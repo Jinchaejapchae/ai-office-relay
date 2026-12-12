@@ -344,3 +344,53 @@ def test_free_extend_and_end_button(session_headers, monkeypatch):
                        headers=session_headers)
     assert resp.json()["meeting_ended"] is True
     assert pending("pickle") == []
+
+
+# ---------------------------------------------------------------- 참가자 확장 (9명)
+
+NEW_AGENTS = ["click", "butjjang", "bird", "gemini", "claude", "gpt"]
+
+
+def test_new_agents_signal_and_pending():
+    for source in NEW_AGENTS:
+        resp = client.get(f"/api/chat/signal?source={source}", headers=API)
+        assert resp.status_code == 200, (source, resp.text)
+        assert resp.json()["has_pending"] is False
+        assert pending(source) == []
+
+
+def test_new_agents_meeting_delivery_and_reply(session_headers):
+    send(session_headers, participants=NEW_AGENTS, mode="free")
+    for source in NEW_AGENTS:
+        items = pending(source)
+        assert len(items) == 1, source
+    # 지목 없이 손들기 후 발언
+    item = pending("gemini")[0]
+    resp = client.post(
+        "/api/chat/claim",
+        json={"meeting_id": item["meeting_id"], "source": "gemini"},
+        headers=API,
+    )
+    assert resp.status_code == 200, resp.text
+    reply(item["id"], "제미나이 의견입니다")
+
+
+def test_new_agents_mention_aliases(session_headers):
+    send(
+        session_headers,
+        message="@클릭 @붓짱 @버드 @제미나이 @클로드 @챗지피티 의견 주세요",
+        participants=NEW_AGENTS,
+        mode="free",
+    )
+    feed = client.get("/api/chat/feed", headers=session_headers).json()
+    mentioned = set()
+    for entry in feed["items"]:
+        mentioned.update(entry.get("mentioned") or [])
+    assert set(NEW_AGENTS) <= mentioned
+
+
+def test_new_agent_one_on_one(session_headers):
+    send(session_headers, participants=["claude"], target="claude", meeting_turns=1)
+    items = pending("claude")
+    assert len(items) == 1
+    assert pending("gpt") == []

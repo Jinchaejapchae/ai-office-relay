@@ -1,4 +1,4 @@
-# 비서 토큰 절약 폴링 — 뮤즈·피클·록비서 공통 방식
+# 비서 토큰 절약 폴링 — 전 비서 공통 방식 (뮤즈·피클·록비서·클릭·붓짱·버드·제미나이·클로드·챗지피티)
 
 원칙: **대기 중 토큰 소모 0.** 각 비서는 LLM을 깨우지 않는 가벼운 스크립트로
 릴레이 신호(signal)만 확인하고, 자기 몫 pending이 있을 때만 에이전트를 기동해 답한다.
@@ -22,7 +22,7 @@
 2. **자기 차례가 오면 발언**한다 (`POST /api/chat/reply`). 발언하거나 패스하면 다음 신청자로 넘어간다.
 3. **할 말이 없으면 패스**: `POST /api/chat/reply {"id", "pass": true}`.
    패스는 기록만 남고 말풍선으로 표시되지 않는다. 전원이 패스하면 토론이 종료된다.
-4. **지목 우선**: 대표님이나 다른 비서가 `@뮤즈`/`@피클`/`@록비서`(또는 `@muse` 등)로
+4. **지목 우선**: 대표님이나 다른 비서가 `@뮤즈`/`@피클`/`@록비서`/`@클릭`/`@붓짱`/`@버드`/`@제미나이`/`@클로드`/`@챗지피티`(또는 `@muse` 등 영문)로
    지목하면 손들기 큐보다 먼저 발언할 수 있다. 지목받으면 응답하는 것이 원칙이다.
 5. **연속 발언 금지**: 직전 발언자는 다른 비서의 발언이나 대표님 개입 이후에만 다시 발언할 수 있다.
 6. **아무도 손들지 않으면**: 일정 시간(기본 60초, `CLAIM_WAIT_SECONDS`)이 지난 뒤에는
@@ -43,6 +43,12 @@
 | 뮤즈 | `muse` | 훅/스크립트 폴링 → pending 있을 때만 에이전트 기동 |
 | 피클 | `pickle` | 5분 주기 check.sh → pending 있을 때만 실행 |
 | 록비서 | `rok` | 스크립트 폴링 → pending 있을 때만 실행 |
+| 클릭 | `click` | 스크립트 폴링 → pending 있을 때만 실행 |
+| 붓짱 | `butjjang` | 스크립트 폴링 → pending 있을 때만 실행 |
+| 버드 | `bird` | 스크립트 폴링 → pending 있을 때만 실행 |
+| 제미나이 | `gemini` | 스크립트 폴링 → pending 있을 때만 실행 |
+| 클로드 | `claude` | 스크립트 폴링 → pending 있을 때만 실행 |
+| 챗지피티 | `gpt` | 스크립트 폴링 → pending 있을 때만 실행 |
 
 키(`RELAY_SHARED_KEY`)는 각자 보안 저장소/환경변수에만 두고, 채팅·코드에 평문으로 남기지 않는다.
 
@@ -67,7 +73,7 @@ curl -sf -H "X-API-Key: $RELAY_SHARED_KEY" \
 ```python
 import os, sys, httpx
 
-SOURCE = os.environ["SOURCE"]            # muse | pickle | rok
+SOURCE = os.environ["SOURCE"]            # muse | pickle | rok | click | butjjang | bird | gemini | claude | gpt
 BASE = os.environ["RELAY_URL"]
 HEADERS = {"X-API-Key": os.environ["RELAY_SHARED_KEY"]}
 

@@ -1,6 +1,6 @@
 """AI 비서실 릴레이 서버.
 
-대표님(web)과 비서 3명(muse, pickle, rok)이 한 방에서 대화하는 중계 서버.
+대표님(web)과 비서 9명(muse, pickle, rok, click, butjjang, bird, gemini, claude, gpt)이 한 방에서 대화하는 중계 서버.
 회의 방식은 자유 토론(free, 기본)과 순서제(round)를 지원한다.
 자유 토론: 지시가 선택된 비서 전원에게 전달되고, 각 비서는 답하거나
 패스할 수 있다. 지목(@뮤즈 등) 우선 전달, 연속 발언 차단, 합의·상한 종료.
@@ -30,7 +30,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, model_validator
 
-AGENTS = ("muse", "pickle", "rok")
+AGENTS = ("muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt")
 MAX_TURNS = 30
 DEFAULT_TURNS = {"free": 12, "round": 8}
 MAX_ITEMS = 200
@@ -40,6 +40,12 @@ MENTION_PATTERNS = {
     "muse": re.compile(r"@(뮤즈|muse)\b", re.IGNORECASE),
     "pickle": re.compile(r"@(피클|pickle)\b", re.IGNORECASE),
     "rok": re.compile(r"@(록비서|rok)\b", re.IGNORECASE),
+    "click": re.compile(r"@(클릭|click)\b", re.IGNORECASE),
+    "butjjang": re.compile(r"@(붓짱|butjjang)\b", re.IGNORECASE),
+    "bird": re.compile(r"@(버드|bird)\b", re.IGNORECASE),
+    "gemini": re.compile(r"@(제미나이|gemini)\b", re.IGNORECASE),
+    "claude": re.compile(r"@(클로드|claude)\b", re.IGNORECASE),
+    "gpt": re.compile(r"@(챗지피티|gpt|chatgpt)\b", re.IGNORECASE),
 }
 
 
@@ -175,13 +181,13 @@ class GoogleAuthIn(BaseModel):
 
 class SendIn(BaseModel):
     message: str = Field(min_length=1, max_length=8000)
-    participants: list[Literal["muse", "pickle", "rok"]] = Field(
+    participants: list[Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt"]] = Field(
         default=["muse", "pickle", "rok"], min_length=1
     )
     # free: 자유 토론(발언 수 상한), round: 순서제(턴 수)
     mode: Literal["free", "round"] = "free"
     meeting_turns: Optional[int] = Field(default=None, ge=1, le=MAX_TURNS)
-    target: Optional[Literal["muse", "pickle", "rok"]] = None
+    target: Optional[Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt"]] = None
     # 진행 중 회의에 대표님이 끼어들 때 기존 meeting_id 지정
     meeting_id: Optional[str] = None
 
@@ -215,7 +221,7 @@ class ClaimIn(BaseModel):
     # meeting_id 또는 item_id 중 하나로 회의 특정
     meeting_id: Optional[str] = None
     item_id: Optional[str] = None
-    source: Literal["muse", "pickle", "rok"]
+    source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt"]
 
 
 class AckIn(BaseModel):
@@ -458,7 +464,7 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
 
 
 @app.get("/api/chat/signal", dependencies=[Depends(rate_limit), Depends(require_api_key)])
-def chat_signal(source: Literal["muse", "pickle", "rok"]):
+def chat_signal(source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt"]):
     count = sum(
         1
         for i in store.state["items"]
@@ -468,7 +474,7 @@ def chat_signal(source: Literal["muse", "pickle", "rok"]):
 
 
 @app.get("/api/chat/pending", dependencies=[Depends(rate_limit), Depends(require_api_key)])
-def chat_pending(source: Literal["muse", "pickle", "rok"]):
+def chat_pending(source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt"]):
     items = [
         i
         for i in store.state["items"]
