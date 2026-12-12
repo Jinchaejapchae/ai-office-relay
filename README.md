@@ -15,10 +15,13 @@
 | POST | `/api/chat/extend` | 세션 | `{meeting_id, add_turns}` — 회의 연장 |
 | GET | `/api/chat/feed` | 세션 | 전체 대화 + 진행 중 회의 |
 | POST | `/api/chat/ack` | 세션 | 대시보드 표시 확인 |
+| POST | `/api/chat/clear` | 세션 | 화면 비우기 (피드 삭제, 회의 종료) |
+| POST | `/api/chat/summarize` | 세션 | 대화 전문을 뮤즈에게 요약 요청 (pending 전달) |
 
 무한루프 방지: 턴 상한 30, 중복 reply 시 다음 턴 재생성 금지, 같은 회의 pending 중복 생성 금지.
-상태는 `/tmp` JSON 원자적 저장, 최대 200건(pending 보존). Render 무료 플랜은 재시작 시
-기록이 사라질 수 있다.
+상태 저장은 `DATABASE_URL`이 있으면 Neon Postgres 단일 행 JSONB(영구 저장,
+재배포·재시작해도 대화 유지), 없으면 `/tmp` JSON 파일 폴백. 최대 1000건(pending 보존).
+`/healthz` 응답의 `storage` 필드로 현재 백엔드(postgres/file) 확인 가능.
 
 ## 환경변수
 
@@ -28,6 +31,7 @@
 - `GOOGLE_CLIENT_ID` — Google OAuth 클라이언트 ID
 - `ALLOWED_EMAILS` — 로그인 허용 이메일 (콤마 구분)
 - `ALLOWED_ORIGINS` — 대시보드 주소 (CORS)
+- `DATABASE_URL` — Neon Postgres 연결 문자열 (선택, 없으면 파일 폴백)
 
 ## 테스트
 

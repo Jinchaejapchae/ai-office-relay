@@ -6,7 +6,8 @@
 패스할 수 있다. 지목(@뮤즈 등) 우선 전달, 연속 발언 차단, 합의·상한 종료.
 
 - 에이전트 API(signal/pending/reply): X-API-Key 헤더 인증 (RELAY_SHARED_KEY)
-- 대시보드 API(send/feed/ack/extend/end): Google 로그인 후 발급된 세션 토큰 인증
+- 대시보드 API(send/feed/ack/extend/end/clear/summarize): Google 로그인 후 발급된 세션 토큰 인증
+- 상태 저장: DATABASE_URL 있으면 Neon Postgres(영구), 없으면 JSON 파일 폴백
 - 비밀값은 전부 환경변수. 코드·채팅에 평문 금지.
 """
 
@@ -20,7 +21,7 @@ import threading
 import time
 import uuid
 from collections import defaultdict, deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -31,10 +32,14 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, model_validator
 
 AGENTS = ("muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt")
+NAMES = {"web": "대표님", "muse": "뮤즈", "pickle": "피클", "rok": "록비서",
+         "click": "클릭", "butjjang": "붓짱", "bird": "버드", "gemini": "제미나이",
+         "claude": "클로드", "gpt": "챗지피티"}
 MAX_TURNS = 30
 DEFAULT_TURNS = {"free": 12, "round": 8}
-MAX_ITEMS = 200
+MAX_ITEMS = 1000
 SESSION_TTL_SECONDS = 24 * 60 * 60
+KST = timezone(timedelta(hours=9))
 
 MENTION_PATTERNS = {
     "muse": re.compile(r"@(뮤즈|muse)\b", re.IGNORECASE),
@@ -72,34 +77,100 @@ def now_iso() -> str:
 
 # ---------------------------------------------------------------- 상태 저장
 
-class Store:
-    """JSON 파일 원자적 저장. pending 항목은 절대 지우지 않는다."""
+def _empty_state() -> dict:
+    return {"items": [], "meetings": {}}
+
+
+def _trim(state: dict) -> None:
+    """상한 초과 시 오래된 done+acked부터 정리. pending은 절대 지우지 않는다."""
+    items = state["items"]
+    if len(items) > MAX_ITEMS:
+        removable = [i for i in items if i["status"] == "done" and i.get("acked")]
+        excess = len(items) - MAX_ITEMS
+        drop_ids = {i["id"] for i in removable[:excess]}
+        state["items"] = [i for i in items if i["id"] not in drop_ids]
+
+
+class FileStore:
+    """JSON 파일 원자적 저장 (DATABASE_URL 없을 때 폴백)."""
+
+    backend = "file"
 
     def __init__(self, path: str):
         self.path = Path(path)
         self.lock = threading.Lock()
-        self.state = {"items": [], "meetings": {}}
+        self.state = _empty_state()
         if self.path.exists():
             try:
                 self.state = json.loads(self.path.read_text(encoding="utf-8"))
             except (json.JSONDecodeError, OSError):
-                self.state = {"items": [], "meetings": {}}
+                self.state = _empty_state()
 
     def save(self) -> None:
-        items = self.state["items"]
-        if len(items) > MAX_ITEMS:
-            # 오래된 done+acked부터 정리, pending은 보존
-            removable = [i for i in items if i["status"] == "done" and i.get("acked")]
-            excess = len(items) - MAX_ITEMS
-            drop_ids = {i["id"] for i in removable[:excess]}
-            self.state["items"] = [i for i in items if i["id"] not in drop_ids]
+        _trim(self.state)
         tmp = self.path.with_suffix(".tmp")
         tmp.parent.mkdir(parents=True, exist_ok=True)
         tmp.write_text(json.dumps(self.state, ensure_ascii=False), encoding="utf-8")
         tmp.replace(self.path)
 
 
-store = Store(env("STATE_PATH", "/tmp/ai-office-state.json"))
+class PostgresStore:
+    """Neon Postgres 단일 행 JSONB 저장. 재배포·재시작해도 대화가 남는다.
+
+    state(id=1, data jsonb, updated_at) 한 행에 전체 상태를 upsert한다.
+    단일 인스턴스 전제: 프로세스 내 lock이 쓰기를 직렬화하고,
+    upsert 자체가 원자적이라 중간 상태가 저장되지 않는다.
+    """
+
+    backend = "postgres"
+
+    def __init__(self, database_url: str):
+        import psycopg  # 지연 임포트: 파일 폴백 시 패키지 없어도 동작
+        from psycopg.types.json import Jsonb
+
+        self._psycopg = psycopg
+        self._Jsonb = Jsonb
+        self.url = database_url
+        self.lock = threading.Lock()
+        self.state = _empty_state()
+        with self._connect() as conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS state ("
+                "id integer PRIMARY KEY, "
+                "data jsonb NOT NULL, "
+                "updated_at timestamptz NOT NULL DEFAULT now())"
+            )
+            row = conn.execute("SELECT data FROM state WHERE id = 1").fetchone()
+            if row and isinstance(row[0], dict):
+                self.state = row[0]
+                self.state.setdefault("items", [])
+                self.state.setdefault("meetings", {})
+
+    def _connect(self):
+        return self._psycopg.connect(self.url, autocommit=True, connect_timeout=10)
+
+    def save(self) -> None:
+        _trim(self.state)
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO state (id, data, updated_at) VALUES (1, %s, now()) "
+                "ON CONFLICT (id) DO UPDATE "
+                "SET data = EXCLUDED.data, updated_at = now()",
+                (self._Jsonb(self.state),),
+            )
+
+
+def make_store():
+    database_url = env("DATABASE_URL")
+    if database_url:
+        try:
+            return PostgresStore(database_url)
+        except Exception as exc:  # 연결 실패 시 서비스 중단 대신 파일 폴백
+            print(f"[경고] Postgres 연결 실패, 파일 저장으로 폴백: {exc}")
+    return FileStore(env("STATE_PATH", "/tmp/ai-office-state.json"))
+
+
+store = make_store()
 
 # ---------------------------------------------------------------- 요청 제한
 
@@ -246,6 +317,7 @@ def new_item(**kwargs) -> dict:
         "id": uuid.uuid4().hex,
         "message": "",
         "source": "web",
+        "kind": "chat",  # chat | summary (요약 카드)
         "status": "done",
         "reply": None,
         "passed": False,
@@ -359,7 +431,7 @@ def end_meeting(meeting: dict, consensus: bool = False) -> None:
 
 @app.get("/healthz")
 def healthz():
-    return {"ok": True}
+    return {"ok": True, "storage": store.backend}
 
 
 @app.post("/api/auth/google", dependencies=[Depends(rate_limit)])
@@ -753,3 +825,80 @@ def chat_ack(body: AckIn, email: str = Depends(require_session)):
                 i["acked"] = True
         store.save()
     return {"ok": True}
+
+
+# ---------------------------------------------------------------- 비우기·요약
+
+@app.post("/api/chat/clear", dependencies=[Depends(rate_limit)])
+def chat_clear(email: str = Depends(require_session)):
+    """화면 비우기: 피드 전체 삭제, 진행 중 회의도 함께 종료."""
+    with store.lock:
+        cleared = len(store.state["items"])
+        store.state = _empty_state()
+        store.save()
+    return {"ok": True, "cleared_items": cleared}
+
+
+def _fmt_kst(iso: Optional[str]) -> str:
+    if not iso:
+        return ""
+    try:
+        dt = datetime.fromisoformat(iso)
+    except ValueError:
+        return ""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(KST).strftime("%Y-%m-%d %H:%M")
+
+
+def build_transcript(items: list[dict]) -> str:
+    """대화 전문을 사람이 읽는 형태로. 요약 요청·저장에 공용."""
+    lines = []
+    for i in items:
+        name = NAMES.get(i["source"], i["source"])
+        if i["source"] == "web":
+            lines.append(f"{name} ({_fmt_kst(i['created_at'])}): {i['message']}")
+        elif i.get("passed"):
+            lines.append(f"({name} 패스)")
+        elif i.get("reply"):
+            label = "요약" if i.get("kind") == "summary" else name
+            lines.append(f"{label} ({_fmt_kst(i.get('replied_at'))}): {i['reply']}")
+        # pending(답변 대기)은 전문에서 제외
+    return "\n".join(lines)
+
+
+@app.post("/api/chat/summarize", dependencies=[Depends(rate_limit)])
+def chat_summarize(email: str = Depends(require_session)):
+    """요약 요청: 대화 전문을 담아 뮤즈에게 pending으로 전달.
+
+    뮤즈가 reply로 요약을 보내면 피드에 kind=summary 카드로 표시된다.
+    """
+    with store.lock:
+        existing = next(
+            (i for i in store.state["items"]
+             if i.get("kind") == "summary" and i["status"] == "pending"),
+            None,
+        )
+        if existing:
+            return {"ok": True, "duplicate": True, "id": existing["id"]}
+        transcript = build_transcript(
+            [i for i in store.state["items"] if i.get("kind") != "summary"]
+        )
+        if not transcript.strip():
+            raise HTTPException(status_code=422, detail="요약할 대화가 없습니다")
+        if len(transcript) > 60000:
+            transcript = "(앞부분 생략)\n" + transcript[-60000:]
+        prompt = (
+            "[요약 요청] 아래 AI 비서실 대화 전문을 한국어로 깔끔하게 요약해 주세요.\n"
+            "형식(마크다운): ## 핵심 요약 / ## 결정·합의 사항 / ## 할 일 / "
+            "## 쟁점·미결 사항. 해당 없는 항목은 생략하세요.\n\n"
+            f"--- 대화 전문 ---\n{transcript}"
+        )
+        item = new_item(
+            message=prompt, source="muse", kind="summary", status="pending",
+            mentioned=["muse"], participants=["muse"], target="muse",
+            topic="대화 요약",
+        )
+        store.state["items"].append(item)
+        store.save()
+    return {"ok": True, "duplicate": False, "id": item["id"]}

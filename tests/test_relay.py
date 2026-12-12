@@ -12,6 +12,7 @@ os.environ.setdefault("GOOGLE_CLIENT_ID", "test-client-id")
 os.environ.setdefault("ALLOWED_EMAILS", "boss@example.com")
 os.environ.setdefault("RATE_LIMIT_PER_MIN", "10000")
 os.environ["STATE_PATH"] = os.path.join(tempfile.mkdtemp(), "state.json")
+os.environ.pop("DATABASE_URL", None)  # 테스트는 파일 저장으로 고정
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -394,3 +395,124 @@ def test_new_agent_one_on_one(session_headers):
     items = pending("claude")
     assert len(items) == 1
     assert pending("gpt") == []
+
+
+# ---------------------------------------------------------------- 비우기·요약
+
+def test_clear_requires_login():
+    assert client.post("/api/chat/clear").status_code == 401
+
+
+def test_clear_empties_feed_and_ends_meetings(session_headers):
+    send(session_headers, participants=["muse", "pickle"])
+    assert pending("muse")
+    resp = client.post("/api/chat/clear", headers=session_headers)
+    assert resp.status_code == 200
+    assert resp.json()["cleared_items"] >= 3
+    feed = client.get("/api/chat/feed", headers=session_headers).json()
+    assert feed["items"] == []
+    assert feed["active_meetings"] == []
+    assert pending("muse") == [] and pending("pickle") == []
+
+
+def test_summarize_requires_login():
+    assert client.post("/api/chat/summarize").status_code == 401
+
+
+def test_summarize_empty_conversation_422(session_headers):
+    resp = client.post("/api/chat/summarize", headers=session_headers)
+    assert resp.status_code == 422
+
+
+def test_summarize_delivers_transcript_to_muse(session_headers):
+    send(session_headers, message="신제품 가격 정하자", participants=["muse"],
+         meeting_turns=1)
+    reply(pending("muse")[0]["id"], text="9만9천원 제안합니다")
+    resp = client.post("/api/chat/summarize", headers=session_headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["duplicate"] is False
+    items = pending("muse")
+    assert len(items) == 1
+    assert items[0]["kind"] == "summary"
+    assert "신제품 가격 정하자" in items[0]["message"]
+    assert "9만9천원 제안합니다" in items[0]["message"]
+    assert "대표님" in items[0]["message"]
+
+
+def test_summarize_duplicate_guard(session_headers):
+    send(session_headers, participants=["muse"], meeting_turns=1)
+    reply(pending("muse")[0]["id"])
+    first = client.post("/api/chat/summarize", headers=session_headers).json()
+    second = client.post("/api/chat/summarize", headers=session_headers).json()
+    assert second["duplicate"] is True
+    assert second["id"] == first["id"]
+    assert len(pending("muse")) == 1
+
+
+def test_summary_reply_appears_in_feed_as_card(session_headers):
+    send(session_headers, participants=["muse"], meeting_turns=1)
+    reply(pending("muse")[0]["id"], text="의견")
+    client.post("/api/chat/summarize", headers=session_headers)
+    summary_item = pending("muse")[0]
+    reply(summary_item["id"], text="## 핵심 요약\n- 정리 완료")
+    feed = client.get("/api/chat/feed", headers=session_headers).json()
+    cards = [i for i in feed["items"] if i.get("kind") == "summary"]
+    assert len(cards) == 1
+    assert cards[0]["reply"].startswith("## 핵심 요약")
+    assert feed["active_meetings"] == []
+
+
+# ---------------------------------------------------------------- Postgres 저장
+
+def _fake_psycopg_modules(db):
+    """실제 DB 없이 PostgresStore를 검증하는 가짜 psycopg."""
+    import types
+
+    class FakeCursor:
+        def fetchone(self):
+            return (db["data"],) if "data" in db else None
+
+    class FakeConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def execute(self, sql, params=None):
+            if sql.startswith("INSERT INTO state"):
+                db["data"] = params[0]
+            return FakeCursor()
+
+    psycopg = types.ModuleType("psycopg")
+    psycopg.connect = lambda url, **kw: FakeConn()
+    types_mod = types.ModuleType("psycopg.types")
+    json_mod = types.ModuleType("psycopg.types.json")
+    json_mod.Jsonb = lambda value: value
+    return {"psycopg": psycopg, "psycopg.types": types_mod,
+            "psycopg.types.json": json_mod}
+
+
+def test_postgres_store_persists_across_instances(monkeypatch):
+    db = {}
+    for name, mod in _fake_psycopg_modules(db).items():
+        monkeypatch.setitem(sys.modules, name, mod)
+    store1 = main.PostgresStore("postgresql://fake/db")
+    assert store1.state == {"items": [], "meetings": {}}
+    store1.state["items"].append({"id": "x", "status": "done", "acked": True})
+    store1.save()
+    # 재배포 시뮬레이션: 새 인스턴스가 같은 DB에서 복원
+    store2 = main.PostgresStore("postgresql://fake/db")
+    assert [i["id"] for i in store2.state["items"]] == ["x"]
+    assert store2.backend == "postgres"
+
+
+def test_make_store_falls_back_without_database_url(monkeypatch):
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    assert isinstance(main.make_store(), main.FileStore)
+
+
+def test_healthz_reports_storage():
+    resp = client.get("/healthz")
+    assert resp.json()["ok"] is True
+    assert resp.json()["storage"] in ("file", "postgres")
