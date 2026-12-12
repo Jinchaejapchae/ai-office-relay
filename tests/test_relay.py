@@ -516,3 +516,64 @@ def test_healthz_reports_storage():
     resp = client.get("/healthz")
     assert resp.json()["ok"] is True
     assert resp.json()["storage"] in ("file", "postgres")
+
+
+# ---------------------------------------------------------------- 맥락 전달·에이전트 피드
+
+def test_pending_includes_recent_context(session_headers):
+    send(session_headers, message="첫 안건입니다",
+         participants=["muse"], target="muse", meeting_turns=1)
+    reply(pending("muse")[0]["id"], "뮤즈 의견입니다")
+    send(session_headers, message="두 번째 안건입니다",
+         participants=["pickle"], target="pickle", meeting_turns=1)
+    resp = client.get("/api/chat/pending?source=pickle", headers=API)
+    assert resp.status_code == 200
+    context = resp.json()["context"]
+    assert [(c["source"], c["text"]) for c in context] == [
+        ("web", "첫 안건입니다"),
+        ("muse", "뮤즈 의견입니다"),
+        ("web", "두 번째 안건입니다"),
+    ]
+    assert context[0]["name"] == "대표님"
+    assert context[1]["name"] == "뮤즈"
+    assert all(c["at"] for c in context)
+
+
+def test_pending_context_capped_at_20(session_headers):
+    for n in range(25):
+        send(session_headers, message=f"지시 {n}",
+             participants=["muse"], target="muse", meeting_turns=1)
+    resp = client.get("/api/chat/pending?source=muse", headers=API)
+    context = resp.json()["context"]
+    assert len(context) == 20
+    assert context[0]["text"] == "지시 5"
+    assert context[-1]["text"] == "지시 24"
+
+
+def test_pending_context_excludes_pass_and_pending(session_headers, monkeypatch):
+    monkeypatch.setenv("CLAIM_WAIT_SECONDS", "0")
+    send(session_headers, message="토론 주제",
+         participants=["muse", "pickle"], meeting_turns=12)
+    muse_item = pending("muse")[0]
+    resp = client.post("/api/chat/reply",
+                       json={"id": muse_item["id"], "pass": True}, headers=API)
+    assert resp.status_code == 200
+    context = client.get("/api/chat/pending?source=pickle",
+                         headers=API).json()["context"]
+    # 패스와 답변 대기 항목은 맥락에서 제외, 대표님 지시만 남는다
+    assert [(c["source"], c["text"]) for c in context] == [("web", "토론 주제")]
+
+
+def test_agent_feed_requires_api_key():
+    assert client.get("/api/chat/agent-feed").status_code == 401
+    assert client.get("/api/chat/agent-feed",
+                      headers={"X-API-Key": "wrong"}).status_code == 401
+
+
+def test_agent_feed_matches_session_feed(session_headers):
+    send(session_headers, message="피드 확인 주제",
+         participants=["muse", "pickle"], meeting_turns=12)
+    session_feed = client.get("/api/chat/feed", headers=session_headers).json()
+    agent_feed = client.get("/api/chat/agent-feed", headers=API).json()
+    assert agent_feed == session_feed
+    assert agent_feed["active_meetings"]

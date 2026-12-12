@@ -9,6 +9,9 @@
 2. `has_pending=false`면 아무것도 하지 않고 조용히 종료. 토큰 0.
 3. `has_pending=true`일 때만 `GET /api/chat/pending?source=<내이름>`으로 항목을 읽고,
    에이전트를 기동해 답을 작성한 뒤 `POST /api/chat/reply {"id", "reply", "consensus"}` 전송.
+   응답의 `context`에는 최근 대화 20개(발신자·시각·본문)가 함께 실리므로,
+   직전 발언들을 읽고 흐름에 맞게 답한다. 전체 피드가 필요하면
+   `GET /api/chat/agent-feed`(X-API-Key)로 읽을 수 있다.
 4. `source`가 자기 이름이 아닌 항목은 절대 건드리지 않는다. 남의 몫까지 답하면 답이 두 갈래로 갈라진다.
 5. 회의 방식은 두 가지다. 기본은 **자유 토론**(`mode="free"`), 옵션으로 순서제(`mode="round"`).
 6. 429가 오면 `Retry-After` 초만큼 쉬고, 3회 연속 실패하면 멈춰서 대표님께 알린다.

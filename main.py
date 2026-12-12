@@ -5,7 +5,8 @@
 자유 토론: 지시가 선택된 비서 전원에게 전달되고, 각 비서는 답하거나
 패스할 수 있다. 지목(@뮤즈 등) 우선 전달, 연속 발언 차단, 합의·상한 종료.
 
-- 에이전트 API(signal/pending/reply): X-API-Key 헤더 인증 (RELAY_SHARED_KEY)
+- 에이전트 API(signal/pending/reply/claim/agent-feed): X-API-Key 헤더 인증 (RELAY_SHARED_KEY)
+  pending 응답에는 최근 대화 맥락(context, 최근 20개)이 함께 실린다.
 - 대시보드 API(send/feed/ack/extend/end/clear/summarize): Google 로그인 후 발급된 세션 토큰 인증
 - 상태 저장: DATABASE_URL 있으면 Neon Postgres(영구), 없으면 JSON 파일 폴백
 - 비밀값은 전부 환경변수. 코드·채팅에 평문 금지.
@@ -545,6 +546,31 @@ def chat_signal(source: Literal["muse", "pickle", "rok", "click", "butjjang", "b
     return {"has_pending": count > 0, "count": count}
 
 
+CONTEXT_LIMIT = 20
+
+
+def recent_context(limit: int = CONTEXT_LIMIT) -> list[dict]:
+    """최근 대화 맥락. 비서가 직전 발언들을 보고 답할 수 있게 pending에 동봉.
+
+    대표님 지시와 비서 발언(요약 카드 포함)만 담고, 패스·답변 대기는 제외한다.
+    """
+    messages = []
+    for i in store.state["items"]:
+        if i["source"] == "web":
+            messages.append({
+                "source": "web", "name": NAMES["web"],
+                "at": i["created_at"], "text": i["message"],
+            })
+        elif i.get("reply"):
+            messages.append({
+                "source": i["source"],
+                "name": "요약" if i.get("kind") == "summary"
+                        else NAMES.get(i["source"], i["source"]),
+                "at": i.get("replied_at"), "text": i["reply"],
+            })
+    return messages[-limit:]
+
+
 @app.get("/api/chat/pending", dependencies=[Depends(rate_limit), Depends(require_api_key)])
 def chat_pending(source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt"]):
     items = [
@@ -554,7 +580,7 @@ def chat_pending(source: Literal["muse", "pickle", "rok", "click", "butjjang", "
     ]
     # 지목받은 항목 우선
     items.sort(key=lambda i: 0 if source in i.get("mentioned", []) else 1)
-    return {"items": items}
+    return {"items": items, "context": recent_context()}
 
 
 @app.post("/api/chat/claim", dependencies=[Depends(rate_limit), Depends(require_api_key)])
@@ -790,8 +816,7 @@ def chat_end(body: EndIn, email: str = Depends(require_session)):
     return {"ok": True, "meeting_ended": True}
 
 
-@app.get("/api/chat/feed", dependencies=[Depends(rate_limit)])
-def chat_feed(email: str = Depends(require_session)):
+def feed_payload() -> dict:
     meetings = store.state["meetings"]
     active = [
         {
@@ -814,6 +839,18 @@ def chat_feed(email: str = Depends(require_session)):
         if not m["ended"]
     ]
     return {"items": store.state["items"], "active_meetings": active}
+
+
+@app.get("/api/chat/feed", dependencies=[Depends(rate_limit)])
+def chat_feed(email: str = Depends(require_session)):
+    return feed_payload()
+
+
+@app.get("/api/chat/agent-feed",
+         dependencies=[Depends(rate_limit), Depends(require_api_key)])
+def chat_agent_feed():
+    """에이전트용 피드. 세션 피드와 동일 내용을 X-API-Key로 읽는다."""
+    return feed_payload()
 
 
 @app.post("/api/chat/ack", dependencies=[Depends(rate_limit)])
