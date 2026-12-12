@@ -5,8 +5,9 @@
 자유 토론: 지시가 선택된 비서 전원에게 전달되고, 각 비서는 답하거나
 패스할 수 있다. 지목(@뮤즈 등) 우선 전달, 연속 발언 차단, 합의·상한 종료.
 
-- 에이전트 API(signal/pending/reply/claim/agent-feed): X-API-Key 헤더 인증 (RELAY_SHARED_KEY)
+- 에이전트 API(signal/pending/reply/claim/agent-feed/agent-message): X-API-Key 헤더 인증 (RELAY_SHARED_KEY)
   pending 응답에는 최근 대화 맥락(context, 최근 20개)이 함께 실린다.
+  agent-message는 pending 없이 비서가 먼저 발언할 때 쓴다(대표님 초대 인사 등).
 - 대시보드 API(send/feed/ack/extend/end/clear/summarize): Google 로그인 후 발급된 세션 토큰 인증
 - 상태 저장: DATABASE_URL 있으면 Neon Postgres(영구), 없으면 JSON 파일 폴백
 - 비밀값은 전부 환경변수. 코드·채팅에 평문 금지.
@@ -298,6 +299,11 @@ class ClaimIn(BaseModel):
 
 class AckIn(BaseModel):
     ids: list[str] = Field(default_factory=list)
+
+
+class AgentMessageIn(BaseModel):
+    source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt"]
+    message: str = Field(min_length=1, max_length=16000)
 
 
 # ---------------------------------------------------------------- 앱
@@ -851,6 +857,80 @@ def chat_feed(email: str = Depends(require_session)):
 def chat_agent_feed():
     """에이전트용 피드. 세션 피드와 동일 내용을 X-API-Key로 읽는다."""
     return feed_payload()
+
+
+AGENT_MESSAGE_LIMIT_PER_MIN = 5
+_agent_message_rate: dict[str, deque] = defaultdict(deque)
+
+
+def check_agent_message_rate(source: str) -> None:
+    """같은 비서의 주도 발언 스팸 방지: 분당 5회."""
+    now = time.time()
+    with _rate_lock:
+        bucket = _agent_message_rate[source]
+        while bucket and bucket[0] <= now - 60:
+            bucket.popleft()
+        if len(bucket) >= AGENT_MESSAGE_LIMIT_PER_MIN:
+            retry_after = max(1, int(bucket[0] + 60 - now))
+            raise HTTPException(
+                status_code=429,
+                detail="주도 발언은 분당 5회까지입니다",
+                headers={"Retry-After": str(retry_after)},
+            )
+        bucket.append(now)
+
+
+@app.post("/api/chat/agent-message",
+          dependencies=[Depends(rate_limit), Depends(require_api_key)])
+def chat_agent_message(body: AgentMessageIn):
+    """비서 주도 발언. pending이 없어도 먼저 말을 걸 수 있다.
+
+    대표님이 방에서 "대화에 참여해"라고 초대하셨을 때 참여 인사를 남기는 용도.
+    진행 중 회의가 있고 발언자가 참가자면 회의 발언으로 연결해 발언 수를
+    올리고, 없으면 단독 발언으로 기록한다. 피드에는 기존 reply 말풍선과
+    같은 형태로 표시된다.
+    """
+    if not body.message.strip():
+        raise HTTPException(status_code=422, detail="message가 비어 있습니다")
+    check_agent_message_rate(body.source)
+    with store.lock:
+        active = [
+            m for m in store.state["meetings"].values()
+            if not m["ended"] and body.source in m["participants"]
+        ]
+        meeting = max(active, key=lambda m: m.get("last_activity", 0),
+                      default=None)
+        mentioned = [a for a in find_mentions(body.message) if a != body.source]
+        if meeting:
+            mentioned = [a for a in mentioned if a in meeting["participants"]]
+        item = new_item(
+            message="", source=body.source, status="done",
+            reply=body.message, replied_at=now_iso(), mentioned=mentioned,
+            mode=meeting.get("mode", "free") if meeting else "free",
+            meeting_id=meeting["meeting_id"] if meeting else None,
+            topic=meeting["topic"] if meeting else None,
+            meeting_turns=meeting["meeting_turns"] if meeting else None,
+            participants=meeting["participants"] if meeting else [body.source],
+            target=meeting.get("target") if meeting else None,
+        )
+        store.state["items"].append(item)
+        meeting_ended = False
+        speech_count = None
+        if meeting:
+            meeting["speech_count"] = meeting.get("speech_count", 0) + 1
+            speech_count = meeting["speech_count"]
+            meeting["last_speaker"] = body.source
+            meeting["passes"] = []
+            meeting["mentioned"] = mentioned
+            meeting["last_activity"] = time.time()
+            if (meeting.get("mode") == "free"
+                    and speech_count >= meeting["meeting_turns"]):
+                end_meeting(meeting)
+                meeting_ended = True
+        store.save()
+    return {"ok": True, "id": item["id"],
+            "meeting_id": meeting["meeting_id"] if meeting else None,
+            "speech_count": speech_count, "meeting_ended": meeting_ended}
 
 
 @app.post("/api/chat/ack", dependencies=[Depends(rate_limit)])

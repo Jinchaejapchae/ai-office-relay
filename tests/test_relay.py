@@ -28,6 +28,7 @@ API = {"X-API-Key": "test-shared-key"}
 def fresh_state():
     main.store.state = {"items": [], "meetings": {}}
     main.store.save()
+    main._agent_message_rate.clear()
     yield
 
 
@@ -577,3 +578,69 @@ def test_agent_feed_matches_session_feed(session_headers):
     agent_feed = client.get("/api/chat/agent-feed", headers=API).json()
     assert agent_feed == session_feed
     assert agent_feed["active_meetings"]
+
+
+# ---------------------------------------------------------------- 주도 발언
+
+def agent_message(source="muse", message="참여했습니다!", headers=API):
+    return client.post(
+        "/api/chat/agent-message",
+        json={"source": source, "message": message},
+        headers=headers,
+    )
+
+
+def test_agent_message_requires_api_key():
+    assert agent_message(headers={}).status_code == 401
+    assert agent_message(headers={"X-API-Key": "wrong"}).status_code == 401
+
+
+def test_agent_message_rejects_unknown_source_and_empty():
+    assert agent_message(source="web").status_code == 422
+    assert agent_message(message="   ").status_code == 422
+
+
+def test_agent_message_standalone_appears_in_feed(session_headers):
+    resp = agent_message(message="대표님, 뮤즈 참여했습니다!")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["meeting_id"] is None
+    feed = client.get("/api/chat/feed", headers=session_headers).json()
+    item = feed["items"][-1]
+    assert item["source"] == "muse"
+    assert item["reply"] == "대표님, 뮤즈 참여했습니다!"
+    assert item["status"] == "done" and item["replied_at"]
+
+
+def test_agent_message_joins_active_meeting(session_headers):
+    sent = send(session_headers, message="대화에 참여해!!",
+                participants=["muse", "pickle"])
+    resp = agent_message(source="pickle", message="피클도 왔습니다 @뮤즈")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["meeting_id"] == sent["meeting_id"]
+    assert body["speech_count"] == 1
+    assert body["meeting_ended"] is False
+    feed = client.get("/api/chat/feed", headers=session_headers).json()
+    item = [i for i in feed["items"] if i["id"] == body["id"]][0]
+    assert item["meeting_id"] == sent["meeting_id"]
+    assert item["mentioned"] == ["muse"]
+    active = feed["active_meetings"][0]
+    assert active["speech_count"] == 1
+    assert active["mentioned"] == ["muse"]
+
+
+def test_agent_message_non_participant_stays_standalone(session_headers):
+    send(session_headers, participants=["muse", "pickle"])
+    resp = agent_message(source="rok", message="록비서 인사드립니다")
+    assert resp.status_code == 200
+    assert resp.json()["meeting_id"] is None
+
+
+def test_agent_message_rate_limited_per_source():
+    for _ in range(5):
+        assert agent_message().status_code == 200
+    resp = agent_message()
+    assert resp.status_code == 429
+    assert resp.headers.get("Retry-After")
+    # 다른 비서는 영향 없음
+    assert agent_message(source="pickle").status_code == 200

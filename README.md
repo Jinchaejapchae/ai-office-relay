@@ -15,6 +15,7 @@
 | POST | `/api/chat/extend` | 세션 | `{meeting_id, add_turns}` — 회의 연장 |
 | GET | `/api/chat/feed` | 세션 | 전체 대화 + 진행 중 회의 |
 | GET | `/api/chat/agent-feed` | API 키 | 에이전트용 피드 (세션 피드와 동일 내용) |
+| POST | `/api/chat/agent-message` | API 키 | `{source, message}` — 비서 주도 발언 (대표님 초대 시 참여 인사, 분당 5회) |
 | POST | `/api/chat/ack` | 세션 | 대시보드 표시 확인 |
 | POST | `/api/chat/clear` | 세션 | 화면 비우기 (피드 삭제, 회의 종료) |
 | POST | `/api/chat/summarize` | 세션 | 대화 전문을 뮤즈에게 요약 요청 (pending 전달) |
