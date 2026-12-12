@@ -1,10 +1,12 @@
 """AI 비서실 릴레이 서버.
 
-대표님(web)과 비서 3명(muse, pickle, rok)이 한 방에서 대화하고,
-비서들이 돌아가며 자동 회의를 하는 구조의 중계 서버.
+대표님(web)과 비서 3명(muse, pickle, rok)이 한 방에서 대화하는 중계 서버.
+회의 방식은 자유 토론(free, 기본)과 순서제(round)를 지원한다.
+자유 토론: 지시가 선택된 비서 전원에게 전달되고, 각 비서는 답하거나
+패스할 수 있다. 지목(@뮤즈 등) 우선 전달, 연속 발언 차단, 합의·상한 종료.
 
 - 에이전트 API(signal/pending/reply): X-API-Key 헤더 인증 (RELAY_SHARED_KEY)
-- 대시보드 API(send/feed/ack/extend): Google 로그인 후 발급된 세션 토큰 인증
+- 대시보드 API(send/feed/ack/extend/end): Google 로그인 후 발급된 세션 토큰 인증
 - 비밀값은 전부 환경변수. 코드·채팅에 평문 금지.
 """
 
@@ -13,6 +15,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import threading
 import time
 import uuid
@@ -25,12 +28,23 @@ import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 AGENTS = ("muse", "pickle", "rok")
 MAX_TURNS = 30
+DEFAULT_TURNS = {"free": 12, "round": 8}
 MAX_ITEMS = 200
 SESSION_TTL_SECONDS = 24 * 60 * 60
+
+MENTION_PATTERNS = {
+    "muse": re.compile(r"@(뮤즈|muse)\b", re.IGNORECASE),
+    "pickle": re.compile(r"@(피클|pickle)\b", re.IGNORECASE),
+    "rok": re.compile(r"@(록비서|rok)\b", re.IGNORECASE),
+}
+
+
+def find_mentions(text: str) -> list[str]:
+    return [a for a in AGENTS if MENTION_PATTERNS[a].search(text or "")]
 
 
 def env(name: str, default: str = "") -> str:
@@ -164,19 +178,44 @@ class SendIn(BaseModel):
     participants: list[Literal["muse", "pickle", "rok"]] = Field(
         default=["muse", "pickle", "rok"], min_length=1
     )
-    meeting_turns: int = Field(default=8, ge=1, le=MAX_TURNS)
+    # free: 자유 토론(발언 수 상한), round: 순서제(턴 수)
+    mode: Literal["free", "round"] = "free"
+    meeting_turns: Optional[int] = Field(default=None, ge=1, le=MAX_TURNS)
     target: Optional[Literal["muse", "pickle", "rok"]] = None
+    # 진행 중 회의에 대표님이 끼어들 때 기존 meeting_id 지정
+    meeting_id: Optional[str] = None
 
 
 class ReplyIn(BaseModel):
     id: str
-    reply: str = Field(min_length=1, max_length=16000)
+    reply: str = Field(default="", max_length=16000)
     consensus: bool = False
+    # 자유 토론 패스: 할 말이 없으면 pass=true (reply 비워도 됨)
+    pass_: bool = Field(default=False, alias="pass")
+
+    model_config = {"populate_by_name": True}
+
+    @model_validator(mode="after")
+    def _reply_required_unless_pass(self):
+        if not self.pass_ and not self.reply.strip():
+            raise ValueError("패스(pass=true)가 아니면 reply가 필요합니다")
+        return self
 
 
 class ExtendIn(BaseModel):
     meeting_id: str
     add_turns: int = Field(default=4, ge=1, le=MAX_TURNS)
+
+
+class EndIn(BaseModel):
+    meeting_id: str
+
+
+class ClaimIn(BaseModel):
+    # meeting_id 또는 item_id 중 하나로 회의 특정
+    meeting_id: Optional[str] = None
+    item_id: Optional[str] = None
+    source: Literal["muse", "pickle", "rok"]
 
 
 class AckIn(BaseModel):
@@ -203,6 +242,9 @@ def new_item(**kwargs) -> dict:
         "source": "web",
         "status": "done",
         "reply": None,
+        "passed": False,
+        "mentioned": [],
+        "mode": "free",
         "created_at": now_iso(),
         "replied_at": None,
         "acked": False,
@@ -217,13 +259,22 @@ def new_item(**kwargs) -> dict:
     return item
 
 
+def claim_wait_seconds() -> float:
+    try:
+        return float(env("CLAIM_WAIT_SECONDS", "60"))
+    except ValueError:
+        return 60.0
+
+
 def queue_turn(meeting: dict, turn_index: int, message: str) -> dict:
+    """순서제(round) 전용: 다음 차례 비서에게 턴 큐잉."""
     participants = meeting["participants"]
     assignee = participants[(turn_index - 1) % len(participants)]
     item = new_item(
         message=message,
         source=assignee,
         status="pending",
+        mode="round",
         meeting_id=meeting["meeting_id"],
         topic=meeting["topic"],
         turn_index=turn_index,
@@ -233,6 +284,71 @@ def queue_turn(meeting: dict, turn_index: int, message: str) -> dict:
     )
     store.state["items"].append(item)
     return item
+
+
+def has_pending(meeting_id: str, source: str) -> bool:
+    return any(
+        i["meeting_id"] == meeting_id
+        and i["source"] == source
+        and i["status"] == "pending"
+        for i in store.state["items"]
+    )
+
+
+def queue_free(meeting: dict, message: str, mentioned: list[str]) -> list[dict]:
+    """자유 토론: 선택된 비서 전원에게 전달 (이미 pending 있으면 지목만 갱신)."""
+    created = []
+    for agent in meeting["participants"]:
+        if has_pending(meeting["meeting_id"], agent):
+            if agent in mentioned:
+                for i in store.state["items"]:
+                    if (
+                        i["meeting_id"] == meeting["meeting_id"]
+                        and i["source"] == agent
+                        and i["status"] == "pending"
+                    ):
+                        i["mentioned"] = sorted(set(i.get("mentioned", [])) | {agent})
+            continue
+        item = new_item(
+            message=message,
+            source=agent,
+            status="pending",
+            mode="free",
+            mentioned=[agent] if agent in mentioned else [],
+            meeting_id=meeting["meeting_id"],
+            topic=meeting["topic"],
+            turn_index=meeting.get("speech_count", 0) + 1,
+            meeting_turns=meeting["meeting_turns"],
+            participants=meeting["participants"],
+            target=meeting.get("target"),
+        )
+        store.state["items"].append(item)
+        created.append(item)
+    return created
+
+
+def free_prompt(meeting: dict, context: str) -> str:
+    return (
+        f"[자유 토론 발언 {meeting.get('speech_count', 0)}/{meeting['meeting_turns']}] "
+        f"주제: {meeting['topic']}\n{context}\n"
+        "규칙: 할 말이 있으면 먼저 POST /api/chat/claim 으로 손을 드세요. "
+        "발언권 큐 맨 앞이거나 지목(@비서)받았을 때 발언할 수 있습니다. "
+        "할 말이 없으면 pass=true로 패스하세요. "
+        "합의에 도달하면 consensus=true를 보내세요."
+    )
+
+
+def end_meeting(meeting: dict, consensus: bool = False) -> None:
+    meeting["ended"] = True
+    if consensus:
+        meeting["consensus"] = True
+    meeting["claim_queue"] = []
+    # 남은 pending은 패스 처리로 정리
+    for i in store.state["items"]:
+        if i["meeting_id"] == meeting["meeting_id"] and i["status"] == "pending":
+            i["status"] = "done"
+            i["passed"] = True
+            i["replied_at"] = now_iso()
 
 
 @app.get("/healthz")
@@ -255,38 +371,81 @@ async def auth_google(body: GoogleAuthIn):
 
 @app.post("/api/chat/send", dependencies=[Depends(rate_limit)])
 def chat_send(body: SendIn, email: str = Depends(require_session)):
-    participants = list(dict.fromkeys(body.participants))  # 중복 제거, 순서 유지
-    if body.target:
-        participants = [body.target]
-    meeting_id = uuid.uuid4().hex
-    meeting = {
-        "meeting_id": meeting_id,
-        "topic": body.message,
-        "participants": participants,
-        "meeting_turns": body.meeting_turns,
-        "target": body.target,
-        "ended": False,
-        "consensus": False,
-    }
     with store.lock:
+        # 대표님 개입: 진행 중 회의에 끼어들기
+        if body.meeting_id:
+            meeting = store.state["meetings"].get(body.meeting_id)
+            if meeting is None:
+                raise HTTPException(status_code=404, detail="회의를 찾을 수 없음")
+            mentioned = [a for a in find_mentions(body.message)
+                         if a in meeting["participants"]]
+            store.state["items"].append(
+                new_item(
+                    message=body.message, source="web", status="done", acked=True,
+                    mode=meeting.get("mode", "free"), mentioned=mentioned,
+                    meeting_id=meeting["meeting_id"], topic=meeting["topic"],
+                    meeting_turns=meeting["meeting_turns"],
+                    participants=meeting["participants"],
+                    target=meeting.get("target"),
+                )
+            )
+            meeting["ended"] = False
+            meeting["last_speaker"] = None  # 대표님 개입 후 연속 발언 제한 해제
+            meeting["passes"] = []
+            meeting["mentioned"] = mentioned
+            meeting["last_activity"] = time.time()
+            if meeting.get("mode") == "free":
+                queue_free(meeting, free_prompt(meeting, f"대표님: {body.message}"),
+                           mentioned)
+            store.save()
+            return {"meeting_id": meeting["meeting_id"], "interjected": True,
+                    "mentioned": mentioned}
+
+        participants = list(dict.fromkeys(body.participants))
+        if body.target:
+            participants = [body.target]
+        turns = body.meeting_turns or DEFAULT_TURNS[body.mode]
+        meeting_id = uuid.uuid4().hex
+        mentioned = [a for a in find_mentions(body.message) if a in participants]
+        meeting = {
+            "meeting_id": meeting_id,
+            "topic": body.message,
+            "participants": participants,
+            "mode": body.mode,
+            "meeting_turns": turns,
+            "target": body.target,
+            "ended": False,
+            "consensus": False,
+            "speech_count": 0,
+            "last_speaker": None,
+            "passes": [],
+            "claim_queue": [],
+            "mentioned": mentioned,
+            "last_activity": time.time(),
+        }
         store.state["meetings"][meeting_id] = meeting
-        # 대표님 원문 (피드 표시용)
         store.state["items"].append(
             new_item(
-                message=body.message,
-                source="web",
-                status="done",
-                acked=True,
-                meeting_id=meeting_id,
-                topic=body.message,
-                meeting_turns=body.meeting_turns,
-                participants=participants,
+                message=body.message, source="web", status="done", acked=True,
+                mode=body.mode, mentioned=mentioned,
+                meeting_id=meeting_id, topic=body.message,
+                meeting_turns=turns, participants=participants,
                 target=body.target,
             )
         )
-        if body.meeting_turns > 1:
+        if body.mode == "free":
+            created = queue_free(
+                meeting,
+                free_prompt(meeting, f"대표님 지시: {body.message}"),
+                mentioned,
+            )
+            store.save()
+            return {"meeting_id": meeting_id, "mode": "free",
+                    "delivered_to": [i["source"] for i in created],
+                    "mentioned": mentioned}
+        if turns > 1:
             prompt = (
-                f"[자동 회의 1/{body.meeting_turns}] 주제: {body.message}\n"
+                f"[자동 회의 1/{turns}] 주제: {body.message}\n"
                 f"참가자: {', '.join(participants)}. 첫 의견을 내주세요. "
                 "합의에 도달했다고 판단하면 reply와 함께 consensus=true를 보내세요."
             )
@@ -294,7 +453,8 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
             prompt = body.message
         first = queue_turn(meeting, 1, prompt)
         store.save()
-    return {"meeting_id": meeting_id, "first_turn_id": first["id"], "assignee": first["source"]}
+    return {"meeting_id": meeting_id, "mode": "round",
+            "first_turn_id": first["id"], "assignee": first["source"]}
 
 
 @app.get("/api/chat/signal", dependencies=[Depends(rate_limit), Depends(require_api_key)])
@@ -309,13 +469,127 @@ def chat_signal(source: Literal["muse", "pickle", "rok"]):
 
 @app.get("/api/chat/pending", dependencies=[Depends(rate_limit), Depends(require_api_key)])
 def chat_pending(source: Literal["muse", "pickle", "rok"]):
-    return {
-        "items": [
-            i
-            for i in store.state["items"]
-            if i["source"] == source and i["status"] == "pending"
-        ]
-    }
+    items = [
+        i
+        for i in store.state["items"]
+        if i["source"] == source and i["status"] == "pending"
+    ]
+    # 지목받은 항목 우선
+    items.sort(key=lambda i: 0 if source in i.get("mentioned", []) else 1)
+    return {"items": items}
+
+
+@app.post("/api/chat/claim", dependencies=[Depends(rate_limit), Depends(require_api_key)])
+def chat_claim(body: ClaimIn):
+    """발언권 신청(손들기). 먼저 신청한 순서대로 큐 형성."""
+    with store.lock:
+        meeting = None
+        if body.meeting_id:
+            meeting = store.state["meetings"].get(body.meeting_id)
+        elif body.item_id:
+            item = next((i for i in store.state["items"] if i["id"] == body.item_id),
+                        None)
+            if item:
+                meeting = store.state["meetings"].get(item["meeting_id"] or "")
+        if meeting is None:
+            raise HTTPException(status_code=404, detail="회의를 찾을 수 없음")
+        if meeting.get("mode") != "free":
+            raise HTTPException(status_code=422, detail="순서제 회의에서는 손들기가 없습니다")
+        if meeting["ended"]:
+            raise HTTPException(status_code=409, detail="이미 종료된 회의입니다")
+        if body.source not in meeting["participants"]:
+            raise HTTPException(status_code=403, detail="참가 비서가 아닙니다")
+        queue = meeting.setdefault("claim_queue", [])
+        if body.source not in queue:
+            queue.append(body.source)
+        meeting["last_activity"] = time.time()
+        store.save()
+        return {"ok": True, "claim_queue": list(queue),
+                "position": queue.index(body.source) + 1}
+
+
+def _free_reply(body: ReplyIn, item: dict, meeting: dict) -> dict:
+    source = item["source"]
+    queue = meeting.setdefault("claim_queue", [])
+    mentioned = meeting.get("mentioned", [])
+
+    if body.pass_:
+        item["status"] = "done"
+        item["passed"] = True
+        item["replied_at"] = now_iso()
+        if source in queue:
+            queue.remove(source)
+        if source in mentioned:
+            mentioned.remove(source)
+        passes = meeting.setdefault("passes", [])
+        if source not in passes:
+            passes.append(source)
+        # 마지막 발언자를 제외한 전원이 패스하면 토론 종료
+        others = [p for p in meeting["participants"]
+                  if p != meeting.get("last_speaker")]
+        if others and all(p in passes for p in others) and not queue:
+            end_meeting(meeting)
+        meeting["last_activity"] = time.time()
+        return {"ok": True, "passed": True, "duplicate": False,
+                "claim_queue": list(queue),
+                "meeting_ended": meeting["ended"]}
+
+    # 연속 발언 차단: 직전 발언자는 다른 발언/대표님 개입 전 재발언 불가
+    if (len(meeting["participants"]) > 1
+            and meeting.get("last_speaker") == source):
+        raise HTTPException(
+            status_code=409,
+            detail="연속 발언은 허용되지 않습니다. 다른 비서 발언이나 대표님 개입 후 발언하세요",
+        )
+    # 발언권: 지목 우선 > 손들기 큐 맨 앞 > 큐 비고 대기 시간 경과 시 자유 발언
+    # 1:1(참가자 1명)은 손들기 없이 바로 발언
+    if len(meeting["participants"]) == 1 or source in mentioned:
+        pass  # 지목받으면 큐보다 우선
+    elif queue:
+        if queue[0] != source:
+            raise HTTPException(
+                status_code=409,
+                detail=f"발언권 대기 중입니다. 현재 차례: {queue[0]}",
+            )
+    else:
+        waited = time.time() - meeting.get("last_activity", 0)
+        if waited < claim_wait_seconds():
+            raise HTTPException(
+                status_code=409,
+                detail="먼저 손들기(claim)를 하거나 대기 시간이 지난 뒤 발언하세요",
+            )
+
+    item["status"] = "done"
+    item["reply"] = body.reply
+    item["replied_at"] = now_iso()
+    if source in queue:
+        queue.remove(source)
+    meeting["speech_count"] = meeting.get("speech_count", 0) + 1
+    meeting["last_speaker"] = source
+    meeting["passes"] = []
+    meeting["last_activity"] = time.time()
+    # 발언 속 지목은 다음 발언 우선권으로
+    new_mentioned = [a for a in find_mentions(body.reply)
+                     if a in meeting["participants"] and a != source]
+    meeting["mentioned"] = new_mentioned
+
+    if body.consensus:
+        end_meeting(meeting, consensus=True)
+    elif meeting["speech_count"] >= meeting["meeting_turns"]:
+        end_meeting(meeting)
+    else:
+        # 후속 발언 기회: 발언자 제외 전원에게 전달
+        context = f"직전 발언({source}): {body.reply}"
+        targets = [p for p in meeting["participants"] if p != source] \
+            or meeting["participants"]
+        saved = meeting["participants"]
+        meeting["participants"] = targets
+        queue_free(meeting, free_prompt(meeting, context), new_mentioned)
+        meeting["participants"] = saved
+    return {"ok": True, "passed": False, "duplicate": False,
+            "speech_count": meeting["speech_count"],
+            "claim_queue": list(queue), "mentioned": new_mentioned,
+            "meeting_ended": meeting["ended"]}
 
 
 @app.post("/api/chat/reply", dependencies=[Depends(rate_limit), Depends(require_api_key)])
@@ -325,14 +599,18 @@ def chat_reply(body: ReplyIn):
         if item is None:
             raise HTTPException(status_code=404, detail="항목을 찾을 수 없음")
         if item["status"] == "done":
-            # 중복 reply: 다음 턴을 다시 만들지 않는다 (멱등)
             return {"ok": True, "duplicate": True, "next_turn_id": None}
+
+        meeting = store.state["meetings"].get(item["meeting_id"] or "")
+        if meeting and meeting.get("mode") == "free" and not meeting["ended"]:
+            result = _free_reply(body, item, meeting)
+            store.save()
+            return result
 
         item["status"] = "done"
         item["reply"] = body.reply
         item["replied_at"] = now_iso()
 
-        meeting = store.state["meetings"].get(item["meeting_id"] or "")
         next_item = None
         if meeting and not meeting["ended"]:
             turn_index = item["turn_index"] or 1
@@ -342,7 +620,6 @@ def chat_reply(body: ReplyIn):
             elif turn_index >= meeting["meeting_turns"]:
                 meeting["ended"] = True
             else:
-                # 같은 회의에 pending이 이미 있으면 추가 생성 금지
                 has_pending = any(
                     i["meeting_id"] == meeting["meeting_id"] and i["status"] == "pending"
                     for i in store.state["items"]
@@ -385,27 +662,54 @@ def chat_extend(body: ExtendIn, email: str = Depends(require_session)):
 
         revived = None
         if meeting["ended"] and not meeting["consensus"]:
-            done_turns = [
-                i
-                for i in store.state["items"]
-                if i["meeting_id"] == body.meeting_id and i["turn_index"]
-            ]
-            last = max(done_turns, key=lambda i: i["turn_index"], default=None)
-            if last and last["turn_index"] < new_total:
-                meeting["ended"] = False
-                next_index = last["turn_index"] + 1
-                prompt = (
-                    f"[자동 회의 {next_index}/{new_total}] 주제: {meeting['topic']}\n"
-                    f"직전 의견({last['source']}): {last['reply']}\n"
-                    "대표님이 회의를 연장했습니다. 결론을 향해 이어가 주세요."
-                )
-                revived = queue_turn(meeting, next_index, prompt)
+            meeting["ended"] = False
+            meeting["passes"] = []
+            meeting["last_activity"] = time.time()
+            if meeting.get("mode") == "free":
+                if meeting.get("speech_count", 0) < new_total:
+                    created = queue_free(
+                        meeting,
+                        free_prompt(meeting, "대표님이 토론을 연장했습니다. 결론을 향해 이어가 주세요."),
+                        meeting.get("mentioned", []),
+                    )
+                    revived = created[0] if created else None
+                else:
+                    meeting["ended"] = True
+            else:
+                done_turns = [
+                    i
+                    for i in store.state["items"]
+                    if i["meeting_id"] == body.meeting_id and i["turn_index"]
+                ]
+                last = max(done_turns, key=lambda i: i["turn_index"], default=None)
+                if last and last["turn_index"] < new_total:
+                    next_index = last["turn_index"] + 1
+                    prompt = (
+                        f"[자동 회의 {next_index}/{new_total}] 주제: {meeting['topic']}\n"
+                        f"직전 의견({last['source']}): {last['reply']}\n"
+                        "대표님이 회의를 연장했습니다. 결론을 향해 이어가 주세요."
+                    )
+                    revived = queue_turn(meeting, next_index, prompt)
+                else:
+                    meeting["ended"] = True
         store.save()
     return {
         "ok": True,
         "meeting_turns": new_total,
         "revived_turn_id": revived["id"] if revived else None,
     }
+
+
+@app.post("/api/chat/end", dependencies=[Depends(rate_limit)])
+def chat_end(body: EndIn, email: str = Depends(require_session)):
+    """대표님 종료 버튼."""
+    with store.lock:
+        meeting = store.state["meetings"].get(body.meeting_id)
+        if meeting is None:
+            raise HTTPException(status_code=404, detail="회의를 찾을 수 없음")
+        end_meeting(meeting)
+        store.save()
+    return {"ok": True, "meeting_ended": True}
 
 
 @app.get("/api/chat/feed", dependencies=[Depends(rate_limit)])
@@ -416,7 +720,15 @@ def chat_feed(email: str = Depends(require_session)):
             "meeting_id": m["meeting_id"],
             "topic": m["topic"],
             "participants": m["participants"],
+            "mode": m.get("mode", "free"),
             "meeting_turns": m["meeting_turns"],
+            "speech_count": m.get("speech_count", 0),
+            "claim_queue": m.get("claim_queue", []),
+            "mentioned": m.get("mentioned", []),
+            "waiting_for_claim": (
+                m.get("mode") == "free" and not m.get("claim_queue")
+                and not m.get("mentioned")
+            ),
             "ended": m["ended"],
             "consensus": m["consensus"],
         }

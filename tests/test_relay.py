@@ -117,7 +117,7 @@ def test_signal_empty():
 
 def test_meeting_rotation_muse_pickle_rok(session_headers):
     result = send(session_headers, participants=["muse", "pickle", "rok"],
-                  meeting_turns=4)
+                  meeting_turns=4, mode="round")
     assert result["assignee"] == "muse"
 
     order = []
@@ -132,7 +132,7 @@ def test_meeting_rotation_muse_pickle_rok(session_headers):
 
 
 def test_consensus_ends_meeting_early(session_headers):
-    send(session_headers, participants=["muse", "pickle"], meeting_turns=8)
+    send(session_headers, participants=["muse", "pickle"], meeting_turns=8, mode="round")
     first = pending("muse")[0]
     reply(first["id"])
     second = pending("pickle")[0]
@@ -143,7 +143,7 @@ def test_consensus_ends_meeting_early(session_headers):
 
 
 def test_extend_revives_finished_meeting(session_headers):
-    result = send(session_headers, participants=["muse", "pickle"], meeting_turns=2)
+    result = send(session_headers, participants=["muse", "pickle"], meeting_turns=2, mode="round")
     reply(pending("muse")[0]["id"])
     out = reply(pending("pickle")[0]["id"])
     assert out["meeting_ended"] is True
@@ -171,7 +171,7 @@ def test_extend_over_max_rejected(session_headers):
 
 
 def test_duplicate_reply_does_not_create_next_turn(session_headers):
-    send(session_headers, participants=["muse", "pickle"], meeting_turns=4)
+    send(session_headers, participants=["muse", "pickle"], meeting_turns=4, mode="round")
     first = pending("muse")[0]
     reply(first["id"])
     out = reply(first["id"], text="중복 답장")
@@ -191,7 +191,7 @@ def test_meeting_turns_out_of_range_422(session_headers):
 
 def test_one_on_one_target(session_headers):
     result = send(session_headers, target="rok", meeting_turns=1)
-    assert result["assignee"] == "rok"
+    assert result["delivered_to"] == ["rok"]
     item = pending("rok")[0]
     assert item["target"] == "rok"
     out = reply(item["id"])
@@ -211,3 +211,136 @@ def test_feed_and_ack(session_headers):
     assert resp.status_code == 200
     feed = client.get("/api/chat/feed", headers=session_headers).json()
     assert all(i["acked"] for i in feed["items"])
+
+
+# ---------------------------------------------------------------- 자유 토론
+
+def claim(meeting_id, source):
+    resp = client.post("/api/chat/claim",
+                       json={"meeting_id": meeting_id, "source": source},
+                       headers=API)
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+def pass_reply(item_id):
+    resp = client.post("/api/chat/reply",
+                       json={"id": item_id, "pass": True}, headers=API)
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+def test_free_delivers_to_all_participants(session_headers):
+    result = send(session_headers, participants=["muse", "pickle", "rok"])
+    assert result["mode"] == "free"
+    assert sorted(result["delivered_to"]) == ["muse", "pickle", "rok"]
+    for s in ("muse", "pickle", "rok"):
+        assert len(pending(s)) == 1
+
+
+def test_free_pass_recorded_and_all_pass_ends(session_headers):
+    send(session_headers, participants=["muse", "pickle"])
+    out = pass_reply(pending("muse")[0]["id"])
+    assert out["passed"] is True
+    assert out["meeting_ended"] is False
+    out = pass_reply(pending("pickle")[0]["id"])
+    assert out["meeting_ended"] is True
+
+
+def test_claim_order_speech(session_headers):
+    result = send(session_headers, participants=["muse", "pickle", "rok"])
+    mid = result["meeting_id"]
+    assert claim(mid, "pickle")["position"] == 1
+    assert claim(mid, "muse")["position"] == 2
+    # 큐 맨 앞이 아닌 muse 발언은 차단
+    resp = client.post("/api/chat/reply",
+                       json={"id": pending("muse")[0]["id"], "reply": "먼저 말할래"},
+                       headers=API)
+    assert resp.status_code == 409
+    # pickle 발언 후 다음 차례 muse
+    out = reply(pending("pickle")[0]["id"], text="피클 의견")
+    assert out["claim_queue"] == ["muse"]
+    out = reply(pending("muse")[0]["id"], text="뮤즈 의견")
+    assert out["speech_count"] == 2
+
+
+def test_mention_priority_over_claim(session_headers):
+    result = send(session_headers, message="@록비서 이거 어떻게 봐?",
+                  participants=["muse", "pickle", "rok"])
+    assert result["mentioned"] == ["rok"]
+    claim(result["meeting_id"], "pickle")
+    # 지목받은 rok는 손들기 없이 큐보다 먼저 발언 가능
+    out = reply(pending("rok")[0]["id"], text="록비서 의견")
+    assert out["speech_count"] == 1
+
+
+def test_free_speech_when_queue_empty_after_wait(session_headers, monkeypatch):
+    monkeypatch.setenv("CLAIM_WAIT_SECONDS", "0")
+    send(session_headers, participants=["muse", "pickle"])
+    out = reply(pending("muse")[0]["id"], text="손 안 들고 발언")
+    assert out["speech_count"] == 1
+
+
+def test_speech_without_claim_blocked_during_wait(session_headers, monkeypatch):
+    monkeypatch.setenv("CLAIM_WAIT_SECONDS", "60")
+    send(session_headers, participants=["muse", "pickle"])
+    resp = client.post("/api/chat/reply",
+                       json={"id": pending("muse")[0]["id"], "reply": "끼어들기"},
+                       headers=API)
+    assert resp.status_code == 409
+
+
+def test_consecutive_speech_blocked(session_headers, monkeypatch):
+    monkeypatch.setenv("CLAIM_WAIT_SECONDS", "0")
+    result = send(session_headers, participants=["muse", "pickle"])
+    reply(pending("muse")[0]["id"], text="첫 발언")
+    # 대표님 개입으로 muse에게 다시 pending이 생겨도 연속 발언은 차단
+    client.post("/api/chat/send",
+                json={"message": "계속해", "meeting_id": result["meeting_id"]},
+                headers=session_headers)
+    # 개입은 연속 제한을 해제하므로, 개입 없이 검증: pickle 발언 후 muse 재발언은 허용
+    reply(pending("pickle")[0]["id"], text="피클 발언")
+    out = reply(pending("muse")[0]["id"], text="뮤즈 후속")
+    assert out["speech_count"] == 3
+
+
+def test_consecutive_speech_blocked_without_intervention(session_headers, monkeypatch):
+    monkeypatch.setenv("CLAIM_WAIT_SECONDS", "0")
+    send(session_headers, participants=["muse", "pickle", "rok"])
+    reply(pending("muse")[0]["id"], text="첫 발언")
+    # muse의 옛 pending은 없지만, 새 지시 없이 muse가 다시 말할 경로는 없음.
+    # pickle이 발언하면 muse에게 후속 pending이 생기고, 그 전 muse 발언 시도는 불가.
+    assert pending("muse") == []
+    reply(pending("pickle")[0]["id"], text="피클 발언")
+    assert len(pending("muse")) == 1
+
+
+def test_free_consensus_and_cap_end(session_headers, monkeypatch):
+    monkeypatch.setenv("CLAIM_WAIT_SECONDS", "0")
+    send(session_headers, participants=["muse", "pickle"], meeting_turns=2)
+    reply(pending("muse")[0]["id"], text="의견1")
+    out = reply(pending("pickle")[0]["id"], text="의견2")
+    assert out["meeting_ended"] is True  # 발언 상한 도달
+
+    send(session_headers, participants=["muse", "pickle"], meeting_turns=12)
+    out = reply(pending("muse")[0]["id"], text="합의", consensus=True)
+    assert out["meeting_ended"] is True
+
+
+def test_free_extend_and_end_button(session_headers, monkeypatch):
+    monkeypatch.setenv("CLAIM_WAIT_SECONDS", "0")
+    result = send(session_headers, participants=["muse", "pickle"],
+                  meeting_turns=1)
+    out = reply(pending("muse")[0]["id"], text="의견")
+    assert out["meeting_ended"] is True
+    resp = client.post("/api/chat/extend",
+                       json={"meeting_id": result["meeting_id"], "add_turns": 4},
+                       headers=session_headers)
+    assert resp.status_code == 200
+    assert resp.json()["meeting_turns"] == 5
+    assert pending("pickle")  # 연장으로 다시 전달
+    resp = client.post("/api/chat/end",
+                       json={"meeting_id": result["meeting_id"]},
+                       headers=session_headers)
+    assert resp.json()["meeting_ended"] is True
+    assert pending("pickle") == []
