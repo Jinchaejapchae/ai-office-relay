@@ -1,0 +1,63 @@
+# 비서 토큰 절약 폴링 — 뮤즈·피클·록비서 공통 방식
+
+원칙: **대기 중 토큰 소모 0.** 각 비서는 LLM을 깨우지 않는 가벼운 스크립트로
+릴레이 신호(signal)만 확인하고, 자기 몫 pending이 있을 때만 에이전트를 기동해 답한다.
+
+## 흐름
+
+1. 스크립트가 주기적으로 `GET /api/chat/signal?source=<내이름>` 호출 (헤더 `X-API-Key`).
+2. `has_pending=false`면 아무것도 하지 않고 조용히 종료. 토큰 0.
+3. `has_pending=true`일 때만 `GET /api/chat/pending?source=<내이름>`으로 항목을 읽고,
+   에이전트를 기동해 답을 작성한 뒤 `POST /api/chat/reply {"id", "reply", "consensus"}` 전송.
+4. `source`가 자기 이름이 아닌 항목은 절대 건드리지 않는다. 남의 몫까지 답하면 답이 두 갈래로 갈라진다.
+5. 회의 메시지(`[자동 회의 n/N]`)에는 직전 의견이 인용돼 있다. 흐름을 이어 답하고,
+   합의에 도달하면 `consensus=true`를 보내 회의를 종료한다. 마지막 턴 뒤에는 더 답하지 않는다.
+6. 429가 오면 `Retry-After` 초만큼 쉬고, 3회 연속 실패하면 멈춰서 대표님께 알린다.
+
+## 비서별 적용
+
+| 비서 | source | 확인 방식 |
+|---|---|---|
+| 뮤즈 | `muse` | 훅/스크립트 폴링 → pending 있을 때만 에이전트 기동 |
+| 피클 | `pickle` | 5분 주기 check.sh → pending 있을 때만 실행 |
+| 록비서 | `rok` | 스크립트 폴링 → pending 있을 때만 실행 |
+
+키(`RELAY_SHARED_KEY`)는 각자 보안 저장소/환경변수에만 두고, 채팅·코드에 평문으로 남기지 않는다.
+
+## 예시 스크립트 (bash + curl)
+
+```bash
+#!/usr/bin/env bash
+# 사용법: SOURCE=muse RELAY_URL=https://<render-주소> RELAY_SHARED_KEY=... ./check.sh
+set -euo pipefail
+signal=$(curl -sf -H "X-API-Key: $RELAY_SHARED_KEY" \
+  "$RELAY_URL/api/chat/signal?source=$SOURCE")
+if [ "$(echo "$signal" | python3 -c 'import json,sys; print(json.load(sys.stdin)["has_pending"])')" != "True" ]; then
+  exit 0  # 자기 몫 없음. 토큰 0으로 종료.
+fi
+# 여기부터는 각 비서의 에이전트 기동 명령으로 교체
+curl -sf -H "X-API-Key: $RELAY_SHARED_KEY" \
+  "$RELAY_URL/api/chat/pending?source=$SOURCE"
+```
+
+## 예시 스크립트 (Python)
+
+```python
+import os, sys, httpx
+
+SOURCE = os.environ["SOURCE"]            # muse | pickle | rok
+BASE = os.environ["RELAY_URL"]
+HEADERS = {"X-API-Key": os.environ["RELAY_SHARED_KEY"]}
+
+signal = httpx.get(f"{BASE}/api/chat/signal", params={"source": SOURCE},
+                   headers=HEADERS, timeout=10).json()
+if not signal["has_pending"]:
+    sys.exit(0)  # 대기 중 토큰 소모 0
+
+items = httpx.get(f"{BASE}/api/chat/pending", params={"source": SOURCE},
+                  headers=HEADERS, timeout=10).json()["items"]
+for item in items:
+    reply_text = run_agent(item["message"])  # 각 비서의 에이전트 호출로 교체
+    httpx.post(f"{BASE}/api/chat/reply", headers=HEADERS, timeout=10,
+               json={"id": item["id"], "reply": reply_text, "consensus": False})
+```
