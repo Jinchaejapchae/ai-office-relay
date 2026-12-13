@@ -404,16 +404,20 @@ def test_clear_requires_login():
     assert client.post("/api/chat/clear").status_code == 401
 
 
-def test_clear_empties_feed_and_ends_meetings(session_headers):
+def test_clear_hides_feed_but_preserves_originals(session_headers):
     send(session_headers, participants=["muse", "pickle"])
     assert pending("muse")
     resp = client.post("/api/chat/clear", headers=session_headers)
     assert resp.status_code == 200
-    assert resp.json()["cleared_items"] >= 3
+    assert resp.json()["hidden_items"] >= 3
     feed = client.get("/api/chat/feed", headers=session_headers).json()
     assert feed["items"] == []
-    assert feed["active_meetings"] == []
-    assert pending("muse") == [] and pending("pickle") == []
+    assert feed["hidden_count"] >= 3
+    # 원본은 에이전트 피드에 그대로 남고, 진행 중 회의도 이어진다
+    agent_feed = client.get("/api/chat/agent-feed", headers=API).json()
+    assert len(agent_feed["items"]) >= 3
+    assert feed["active_meetings"]
+    assert pending("muse") and pending("pickle")
 
 
 def test_summarize_requires_login():
@@ -499,7 +503,8 @@ def test_postgres_store_persists_across_instances(monkeypatch):
     for name, mod in _fake_psycopg_modules(db).items():
         monkeypatch.setitem(sys.modules, name, mod)
     store1 = main.PostgresStore("postgresql://fake/db")
-    assert store1.state == {"items": [], "meetings": {}}
+    assert store1.state["items"] == [] and store1.state["meetings"] == {}
+    assert store1.state["agendas"] == []
     store1.state["items"].append({"id": "x", "status": "done", "acked": True})
     store1.save()
     # 재배포 시뮬레이션: 새 인스턴스가 같은 DB에서 복원
@@ -722,3 +727,84 @@ def test_free_prompt_includes_speech_rule(session_headers):
     item = pending("muse")[0]
     assert "직전 의견에 무엇을 보태는지" in item["message"]
     assert "결론 후보 한 줄" in item["message"]
+
+
+# ---------------------------------------------------------------- 답글·안건·화면 비우기
+
+def test_reply_to_quote_on_web_and_agent(session_headers, monkeypatch):
+    monkeypatch.setenv("CLAIM_WAIT_SECONDS", "0")
+    send(session_headers, message="원본 질문입니다", participants=["muse"])
+    feed = client.get("/api/chat/feed", headers=session_headers).json()
+    original = next(i for i in feed["items"] if i["source"] == "web")
+    out = reply(pending("muse")[0]["id"], text="답변입니다")
+    feed = client.get("/api/chat/feed", headers=session_headers).json()
+    muse_item = next(i for i in feed["items"] if i["source"] == "muse")
+    # 대표님이 뮤즈 말풍선에 답글
+    result = send(session_headers, message="그 부분 더 설명해줘",
+                  participants=["muse"], reply_to=muse_item["id"])
+    assert result["reply_to"] == muse_item["id"]
+    feed = client.get("/api/chat/feed", headers=session_headers).json()
+    quoted = [i for i in feed["items"] if i.get("reply_to") == muse_item["id"]]
+    assert quoted and quoted[0]["reply_quote"]["name"] == "뮤즈"
+    assert "답변입니다" in quoted[0]["reply_quote"]["text"]
+    # 없는 원본은 404
+    resp = client.post("/api/chat/send", headers=session_headers, json={
+        "message": "x", "participants": ["muse"], "reply_to": "nope"})
+    assert resp.status_code == 404
+    # 비서 주도 발언 답글
+    resp = client.post("/api/chat/agent-message", headers=API, json={
+        "source": "pickle", "message": "저도 보탭니다",
+        "reply_to": original["id"]})
+    assert resp.status_code == 200
+    assert resp.json()["reply_to"] == original["id"]
+
+
+def test_agenda_lifecycle_with_meeting(session_headers, monkeypatch):
+    monkeypatch.setenv("CLAIM_WAIT_SECONDS", "0")
+    resp = client.post("/api/chat/agenda", headers=session_headers,
+                       json={"title": "블로그 주제 정하기"})
+    assert resp.status_code == 200
+    agenda = resp.json()["agenda"]
+    assert agenda["status"] == "waiting"
+    feed = client.get("/api/chat/feed", headers=session_headers).json()
+    assert feed["agendas"][0]["title"] == "블로그 주제 정하기"
+    # 안건 선택해 회의 시작 → 진행
+    result = send(session_headers, message="안건 회의 시작",
+                  participants=["muse"], agenda_id=agenda["id"])
+    assert result["agenda_id"] == agenda["id"]
+    feed = client.get("/api/chat/feed", headers=session_headers).json()
+    assert feed["agendas"][0]["status"] == "active"
+    assert feed["active_meetings"][0]["agenda_title"] == "블로그 주제 정하기"
+    # 합의 종료 → 완료
+    reply(pending("muse")[0]["id"], text="합의", consensus=True)
+    feed = client.get("/api/chat/feed", headers=session_headers).json()
+    assert feed["agendas"][0]["status"] == "done"
+    # 상태 수동 변경 + 비서도 등록 가능
+    resp = client.post("/api/chat/agenda/status", headers=session_headers,
+                       json={"id": agenda["id"], "status": "waiting"})
+    assert resp.json()["agenda"]["status"] == "waiting"
+    resp = client.post("/api/chat/agenda", headers=API,
+                       json={"title": "비서가 올린 안건"})
+    assert resp.status_code == 200
+    assert client.post("/api/chat/agenda", json={"title": "x"}).status_code == 401
+
+
+def test_clear_then_new_messages_visible(session_headers, monkeypatch):
+    monkeypatch.setenv("CLAIM_WAIT_SECONDS", "0")
+    send(session_headers, message="비우기 전", participants=["muse"])
+    reply(pending("muse")[0]["id"], text="전 답변")
+    client.post("/api/chat/clear", headers=session_headers)
+    feed = client.get("/api/chat/feed", headers=session_headers).json()
+    assert feed["items"] == []
+    send(session_headers, message="비운 뒤 새 지시", participants=["muse"])
+    feed = client.get("/api/chat/feed", headers=session_headers).json()
+    texts = [i["message"] for i in feed["items"] if i["source"] == "web"]
+    assert texts == ["비운 뒤 새 지시"]
+    # 비우기 전 pending이 비운 뒤 답변되면 화면에 보인다
+    client.post("/api/chat/clear", headers=session_headers)
+    reply(pending("muse")[0]["id"], text="늦은 답변")
+    feed = client.get("/api/chat/feed", headers=session_headers).json()
+    assert any(i.get("reply") == "늦은 답변" for i in feed["items"])
+    # 원본 전체는 에이전트 피드에 보존
+    agent_feed = client.get("/api/chat/agent-feed", headers=API).json()
+    assert agent_feed["total_items"] > len(feed["items"])
