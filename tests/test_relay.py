@@ -834,3 +834,107 @@ def test_healthz_reports_version():
     body = client.get("/healthz").json()
     assert body["ok"] is True
     assert body["version"].startswith("2026.12.13")
+# ---------------------------------------------------------------- 첨부 파일
+
+def upload(headers, name="photo.png", data=b"\x89PNG-fake", ctype="image/png"):
+    return client.post("/api/chat/upload", headers=headers,
+                       files={"file": (name, data, ctype)})
+
+
+def test_upload_requires_auth():
+    assert upload({}).status_code == 401
+
+
+def test_upload_and_serve_with_token(session_headers):
+    resp = upload(session_headers, name="사진.png", data=b"img-bytes")
+    assert resp.status_code == 200, resp.text
+    meta = resp.json()["attachment"]
+    assert meta["kind"] == "image" and meta["size"] == 9
+    assert meta["filename"] == "사진.png"
+    # 서명 토큰 URL로는 헤더 없이 접근 가능 (img 태그용)
+    got = client.get(meta["url"])
+    assert got.status_code == 200 and got.content == b"img-bytes"
+    assert got.headers["content-type"].startswith("image/png")
+    # 토큰 없으면 401, 틀린 토큰도 401
+    bare = f"/api/chat/attachment/{meta['id']}"
+    assert client.get(bare).status_code == 401
+    assert client.get(bare + "?t=wrong").status_code == 401
+    # API 키·세션으로는 접근 가능
+    assert client.get(bare, headers=API).status_code == 200
+    assert client.get(bare, headers=session_headers).status_code == 200
+
+
+def test_upload_size_limits(session_headers, monkeypatch):
+    monkeypatch.setitem(main.ATTACHMENT_LIMITS, "image", 10)
+    resp = upload(session_headers, data=b"x" * 11)
+    assert resp.status_code == 413
+    assert "10MB" in resp.json()["detail"] or "MB" in resp.json()["detail"]
+    monkeypatch.setitem(main.ATTACHMENT_LIMITS, "video", 10)
+    resp = upload(session_headers, name="clip.mp4", data=b"x" * 11,
+                  ctype="video/mp4")
+    assert resp.status_code == 413
+    monkeypatch.setitem(main.ATTACHMENT_LIMITS, "file", 10)
+    resp = upload(session_headers, name="doc.pdf", data=b"x" * 11,
+                  ctype="application/pdf")
+    assert resp.status_code == 413
+    assert upload(session_headers, data=b"").status_code == 422
+
+
+def test_send_with_attachment_and_context(session_headers):
+    meta = upload(session_headers, name="보고서.pdf", data=b"pdf",
+                  ctype="application/pdf").json()["attachment"]
+    assert meta["kind"] == "file"
+    # 첨부만으로 전송 가능
+    result = send(session_headers, message="", participants=["muse"],
+                  attachments=[meta["id"]])
+    feed = client.get("/api/chat/feed", headers=session_headers).json()
+    web_item = next(i for i in feed["items"] if i["source"] == "web")
+    assert web_item["attachments"][0]["filename"] == "보고서.pdf"
+    # 비서 pending 프롬프트와 context에 첨부 메타데이터 전달
+    item = pending("muse")[0]
+    assert "보고서.pdf" in item["message"]
+    ctx = client.get("/api/chat/pending?source=muse",
+                     headers=API).json()["context"]
+    assert ctx[-1]["attachments"][0]["id"] == meta["id"]
+    # 없는 첨부 id는 404, 메시지·첨부 둘 다 없으면 422
+    resp = client.post("/api/chat/send", headers=session_headers,
+                       json={"message": "x", "attachments": ["nope"]})
+    assert resp.status_code == 404
+    resp = client.post("/api/chat/send", headers=session_headers,
+                       json={"message": ""})
+    assert resp.status_code == 422
+
+
+def test_reply_and_agent_message_attachments(session_headers, monkeypatch):
+    monkeypatch.setenv("CLAIM_WAIT_SECONDS", "0")
+    meta = upload(session_headers).json()["attachment"]
+    send(session_headers, message="사진 봐줘", participants=["muse"])
+    item = pending("muse")[0]
+    client.post("/api/chat/claim", headers=API,
+                json={"item_id": item["id"], "source": "muse"})
+    resp = client.post("/api/chat/reply", headers=API,
+                       json={"id": item["id"], "reply": "확인했어요",
+                             "attachments": [meta["id"]]})
+    assert resp.status_code == 200, resp.text
+    feed = client.get("/api/chat/feed", headers=session_headers).json()
+    muse_item = next(i for i in feed["items"] if i["source"] == "muse")
+    assert muse_item["attachments"][0]["id"] == meta["id"]
+    # agent-message 첨부
+    resp = client.post("/api/chat/agent-message", headers=API,
+                       json={"source": "pickle", "message": "",
+                             "attachments": [meta["id"]]})
+    assert resp.status_code == 200, resp.text
+
+
+def test_attachment_survives_clear_and_delete(session_headers):
+    meta = upload(session_headers).json()["attachment"]
+    send(session_headers, message="첨부", participants=["muse"],
+         attachments=[meta["id"]])
+    client.post("/api/chat/clear", headers=session_headers)
+    # 화면에서 숨겨져도 파일 원본은 그대로
+    assert client.get(meta["url"]).status_code == 200
+    # 삭제는 인증 필요, 삭제 후 404
+    assert client.delete(f"/api/chat/attachment/{meta['id']}").status_code == 401
+    assert client.delete(f"/api/chat/attachment/{meta['id']}",
+                         headers=API).status_code == 200
+    assert client.get(meta["url"]).status_code == 404

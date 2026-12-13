@@ -10,6 +10,10 @@
   pending 응답에는 최근 대화 맥락(context, 최근 20개)이 함께 실린다.
   agent-message는 pending 없이 비서가 먼저 발언할 때 쓴다(대표님 초대 인사 등).
 - 대시보드 API(send/feed/ack/extend/end/clear/summarize): Google 로그인 후 발급된 세션 토큰 인증
+- 첨부 파일(upload/attachment): 사진 10MB·영상 50MB·일반 파일 20MB 상한.
+  원본은 Neon Postgres attachments 테이블(bytea)에 영구 저장하고,
+  대표님 세션·비서 API 키·첨부별 서명 토큰 중 하나로만 서빙한다.
+  Render 디스크에는 저장하지 않는다(재배포 시 유실).
 - 상태 저장: DATABASE_URL 있으면 Neon Postgres(영구), 없으면 JSON 파일 폴백
 - 비밀값은 전부 환경변수. 코드·채팅에 평문 금지.
 """
@@ -29,9 +33,9 @@ from pathlib import Path
 from typing import Literal, Optional, Union
 
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, model_validator
 
 AGENTS = ("muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt")
@@ -43,6 +47,12 @@ DEFAULT_TURNS = {"free": 12, "round": 8}
 MAX_ITEMS = 1000
 SESSION_TTL_SECONDS = 24 * 60 * 60
 KST = timezone(timedelta(hours=9))
+
+# 첨부 크기 상한 (무료 DB 0.5GB 보호)
+MB = 1024 * 1024
+ATTACHMENT_LIMITS = {"image": 10 * MB, "video": 50 * MB, "file": 20 * MB}
+ATTACHMENT_TOTAL_LIMIT = 400 * MB  # 전체 첨부 합계 상한
+MAX_ATTACHMENTS_PER_MESSAGE = 10
 
 MENTION_PATTERNS = {
     "muse": re.compile(r"@(뮤즈|muse)\b", re.IGNORECASE),
@@ -110,6 +120,7 @@ def _ensure_state(state: dict) -> dict:
         item.setdefault("reply_to", None)
         item.setdefault("reply_quote", None)
         item.setdefault("agenda_id", None)
+        item.setdefault("attachments", [])
         next_seq = max(next_seq, item["display_seq"] + 1, item["seq"] + 1)
     state["next_seq"] = next_seq
     for agenda in state["agendas"]:
@@ -211,6 +222,203 @@ def make_store():
 
 store = make_store()
 
+# ---------------------------------------------------------------- 첨부 저장
+
+def attachment_kind(content_type: str) -> str:
+    if content_type.startswith("image/"):
+        return "image"
+    if content_type.startswith("video/"):
+        return "video"
+    return "file"
+
+
+def attachment_token(attachment_id: str) -> str:
+    """첨부별 서명 토큰. img/video 태그는 헤더를 못 실어 URL 토큰으로 인증한다."""
+    return hmac.new(session_secret(), f"attachment:{attachment_id}".encode(),
+                    hashlib.sha256).hexdigest()[:32]
+
+
+def attachment_meta(row: dict) -> dict:
+    return {
+        "id": row["id"],
+        "filename": row["filename"],
+        "content_type": row["content_type"],
+        "size": row["size"],
+        "kind": attachment_kind(row["content_type"]),
+        "url": f"/api/chat/attachment/{row['id']}?t={attachment_token(row['id'])}",
+    }
+
+
+class FileAttachments:
+    """파일 폴백용 첨부 저장. STATE_PATH 옆 attachments.json에 base64로 둔다.
+
+    운영(Neon)에서는 쓰지 않는다. 테스트와 로컬 실행 전용.
+    """
+
+    def __init__(self, path: str):
+        self.path = Path(path)
+        self.lock = threading.Lock()
+        self.rows: dict[str, dict] = {}
+        if self.path.exists():
+            try:
+                self.rows = json.loads(self.path.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError):
+                self.rows = {}
+
+    def _save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.rows, ensure_ascii=False),
+                       encoding="utf-8")
+        tmp.replace(self.path)
+
+    def put(self, row: dict, data: bytes) -> None:
+        with self.lock:
+            self.rows[row["id"]] = {**row, "data": base64.b64encode(data).decode()}
+            self._save()
+
+    def get(self, attachment_id: str) -> Optional[tuple[dict, bytes]]:
+        row = self.rows.get(attachment_id)
+        if row is None:
+            return None
+        meta = {k: row[k] for k in
+                ("id", "filename", "content_type", "size", "created_at",
+                 "uploaded_by")}
+        return meta, base64.b64decode(row["data"])
+
+    def meta(self, attachment_id: str) -> Optional[dict]:
+        row = self.rows.get(attachment_id)
+        if row is None:
+            return None
+        return {k: row[k] for k in
+                ("id", "filename", "content_type", "size", "created_at",
+                 "uploaded_by")}
+
+    def total_size(self) -> int:
+        return sum(r["size"] for r in self.rows.values())
+
+    def delete(self, attachment_id: str) -> bool:
+        with self.lock:
+            if attachment_id not in self.rows:
+                return False
+            del self.rows[attachment_id]
+            self._save()
+            return True
+
+
+class PostgresAttachments:
+    """Neon Postgres attachments 테이블. 원본 바이너리(bytea) 영구 저장."""
+
+    def __init__(self, database_url: str):
+        import psycopg
+
+        self._psycopg = psycopg
+        self.url = database_url
+        with self._connect() as conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS attachments ("
+                "id text PRIMARY KEY, "
+                "filename text NOT NULL, "
+                "content_type text NOT NULL, "
+                "size bigint NOT NULL, "
+                "data bytea NOT NULL, "
+                "uploaded_by text NOT NULL DEFAULT '', "
+                "created_at timestamptz NOT NULL DEFAULT now())"
+            )
+
+    def _connect(self):
+        return self._psycopg.connect(self.url, autocommit=True, connect_timeout=10)
+
+    def put(self, row: dict, data: bytes) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO attachments "
+                "(id, filename, content_type, size, data, uploaded_by) "
+                "VALUES (%s, %s, %s, %s, %s, %s)",
+                (row["id"], row["filename"], row["content_type"],
+                 row["size"], data, row["uploaded_by"]),
+            )
+
+    def get(self, attachment_id: str) -> Optional[tuple[dict, bytes]]:
+        with self._connect() as conn:
+            found = conn.execute(
+                "SELECT id, filename, content_type, size, data, uploaded_by, "
+                "created_at FROM attachments WHERE id = %s",
+                (attachment_id,),
+            ).fetchone()
+        if found is None:
+            return None
+        meta = {"id": found[0], "filename": found[1],
+                "content_type": found[2], "size": found[3],
+                "uploaded_by": found[5],
+                "created_at": found[6].isoformat() if found[6] else None}
+        return meta, bytes(found[4])
+
+    def meta(self, attachment_id: str) -> Optional[dict]:
+        with self._connect() as conn:
+            found = conn.execute(
+                "SELECT id, filename, content_type, size, uploaded_by, "
+                "created_at FROM attachments WHERE id = %s",
+                (attachment_id,),
+            ).fetchone()
+        if found is None:
+            return None
+        return {"id": found[0], "filename": found[1],
+                "content_type": found[2], "size": found[3],
+                "uploaded_by": found[4],
+                "created_at": found[5].isoformat() if found[5] else None}
+
+    def total_size(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(SUM(size), 0) FROM attachments").fetchone()
+        return int(row[0]) if row else 0
+
+    def delete(self, attachment_id: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM attachments WHERE id = %s", (attachment_id,))
+            return cur.rowcount > 0
+
+
+def make_attachments():
+    if isinstance(store, PostgresStore):
+        try:
+            return PostgresAttachments(store.url)
+        except Exception as exc:
+            print(f"[경고] 첨부 테이블 초기화 실패, 파일 저장으로 폴백: {exc}")
+    state_path = Path(env("STATE_PATH", "/tmp/ai-office-state.json"))
+    return FileAttachments(str(state_path.with_name("attachments.json")))
+
+
+attachments_store = make_attachments()
+
+
+def resolve_attachments(ids: list[str]) -> list[dict]:
+    """첨부 id 목록 검증 후 메타데이터로 변환. 없는 id는 404."""
+    if len(ids) > MAX_ATTACHMENTS_PER_MESSAGE:
+        raise HTTPException(
+            status_code=422,
+            detail=f"첨부는 메시지당 최대 {MAX_ATTACHMENTS_PER_MESSAGE}개까지입니다")
+    resolved = []
+    for attachment_id in ids:
+        row = attachments_store.meta(attachment_id)
+        if row is None:
+            raise HTTPException(status_code=404,
+                                detail="첨부 파일을 찾을 수 없음")
+        resolved.append(attachment_meta(row))
+    return resolved
+
+
+def attachment_context(metas: list[dict]) -> str:
+    if not metas:
+        return ""
+    lines = []
+    for m in metas:
+        kb = max(1, round(m["size"] / 1024))
+        lines.append(f"[첨부] {m['filename']} ({m['kind']}, {kb}KB) {m['url']}")
+    return "\n" + "\n".join(lines)
+
 # ---------------------------------------------------------------- 요청 제한
 
 _rate: dict[str, deque] = defaultdict(deque)
@@ -300,7 +508,9 @@ class GoogleAuthIn(BaseModel):
 
 
 class SendIn(BaseModel):
-    message: str = Field(min_length=1, max_length=8000)
+    message: str = Field(default="", max_length=8000)
+    attachments: list[str] = Field(default_factory=list,
+                                   max_length=MAX_ATTACHMENTS_PER_MESSAGE)
     participants: list[Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt"]] = Field(
         default=["muse", "pickle", "rok"], min_length=1
     )
@@ -315,11 +525,19 @@ class SendIn(BaseModel):
     # 회의 시작 시 선택한 안건 id
     agenda_id: Optional[str] = None
 
+    @model_validator(mode="after")
+    def _message_or_attachment(self):
+        if not self.message.strip() and not self.attachments:
+            raise ValueError("메시지 또는 첨부 파일이 필요합니다")
+        return self
+
 
 class ReplyIn(BaseModel):
     id: str
     reply: str = Field(default="", max_length=16000)
     reply_to: Optional[str] = None
+    attachments: list[str] = Field(default_factory=list,
+                                   max_length=MAX_ATTACHMENTS_PER_MESSAGE)
     consensus: bool = False
     # 자유 토론 패스: 할 말이 없으면 pass=true (reply 비워도 됨)
     pass_: bool = Field(default=False, alias="pass")
@@ -328,7 +546,7 @@ class ReplyIn(BaseModel):
 
     @model_validator(mode="after")
     def _reply_required_unless_pass(self):
-        if not self.pass_ and not self.reply.strip():
+        if not self.pass_ and not self.reply.strip() and not self.attachments:
             raise ValueError("패스(pass=true)가 아니면 reply가 필요합니다")
         return self
 
@@ -365,8 +583,10 @@ class ConclusionIn(BaseModel):
 
 class AgentMessageIn(BaseModel):
     source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt"]
-    message: str = Field(min_length=1, max_length=16000)
+    message: str = Field(default="", max_length=16000)
     reply_to: Optional[str] = None
+    attachments: list[str] = Field(default_factory=list,
+                                   max_length=MAX_ATTACHMENTS_PER_MESSAGE)
 
 
 class AgendaIn(BaseModel):
@@ -386,7 +606,7 @@ _origins = [o.strip() for o in env("ALLOWED_ORIGINS").split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_origins or ["http://localhost:8000"],
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["Authorization", "Content-Type", "X-API-Key"],
 )
 
@@ -420,6 +640,7 @@ def new_item(**kwargs) -> dict:
         "reply_to": None,
         "reply_quote": None,
         "agenda_id": None,
+        "attachments": [],
     }
     item.update(kwargs)
     return item
@@ -668,6 +889,8 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
     with store.lock:
         _ensure_state(store.state)
         reply_to, reply_quote = resolve_reply(body.reply_to)
+        attached = resolve_attachments(body.attachments)
+        message = body.message.strip() or "(첨부 파일)"
         # 대표님 개입: 진행 중 회의에 끼어들기
         if body.meeting_id:
             meeting = store.state["meetings"].get(body.meeting_id)
@@ -677,7 +900,7 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
                          if a in meeting["participants"]]
             store.state["items"].append(
                 new_item(
-                    message=body.message, source="web", status="done", acked=True,
+                    message=message, source="web", status="done", acked=True,
                     mode=meeting.get("mode", "free"), mentioned=mentioned,
                     meeting_id=meeting["meeting_id"], topic=meeting["topic"],
                     meeting_turns=meeting["meeting_turns"],
@@ -685,6 +908,7 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
                     target=meeting.get("target"),
                     reply_to=reply_to, reply_quote=reply_quote,
                     agenda_id=meeting.get("agenda_id"),
+                    attachments=attached,
                 )
             )
             meeting["ended"] = False
@@ -696,7 +920,8 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
             meeting["last_activity"] = time.time()
             if meeting.get("mode") == "free":
                 queue_free(meeting, free_prompt(
-                    meeting, f"대표님: {body.message}" + quote_context(reply_quote)),
+                    meeting, f"대표님: {message}" + quote_context(reply_quote)
+                    + attachment_context(attached)),
                     mentioned)
             store.save()
             return {"meeting_id": meeting["meeting_id"], "interjected": True,
@@ -716,7 +941,7 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
         mentioned = [a for a in find_mentions(body.message) if a in participants]
         meeting = {
             "meeting_id": meeting_id,
-            "topic": body.message,
+            "topic": message,
             "participants": participants,
             "mode": body.mode,
             "meeting_turns": turns,
@@ -738,21 +963,23 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
         store.state["meetings"][meeting_id] = meeting
         store.state["items"].append(
             new_item(
-                message=body.message, source="web", status="done", acked=True,
+                message=message, source="web", status="done", acked=True,
                 mode=body.mode, mentioned=mentioned,
-                meeting_id=meeting_id, topic=body.message,
+                meeting_id=meeting_id, topic=message,
                 meeting_turns=turns, participants=participants,
                 target=body.target,
                 reply_to=reply_to, reply_quote=reply_quote,
                 agenda_id=agenda["id"] if agenda else None,
+                attachments=attached,
             )
         )
         if body.mode == "free":
             agenda_line = f"\n[안건] {agenda['title']}" if agenda else ""
             created = queue_free(
                 meeting,
-                free_prompt(meeting, f"대표님 지시: {body.message}"
-                            + agenda_line + quote_context(reply_quote)),
+                free_prompt(meeting, f"대표님 지시: {message}"
+                            + agenda_line + quote_context(reply_quote)
+                            + attachment_context(attached)),
                 mentioned,
             )
             store.save()
@@ -762,15 +989,16 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
                     "agenda_id": agenda["id"] if agenda else None}
         if turns > 1:
             prompt = (
-                f"[자동 회의 1/{turns}] 주제: {body.message}\n"
+                f"[자동 회의 1/{turns}] 주제: {message}\n"
                 f"참가자: {', '.join(participants)}. 첫 의견을 내주세요. "
                 "합의에 도달했다고 판단하면 reply와 함께 consensus=true를 보내세요."
             )
         else:
-            prompt = body.message
+            prompt = message
         if agenda:
             prompt += f"\n[안건] {agenda['title']}"
         prompt += quote_context(reply_quote)
+        prompt += attachment_context(attached)
         first = queue_turn(meeting, 1, prompt)
         store.save()
     return {"meeting_id": meeting_id, "mode": "round",
@@ -804,6 +1032,7 @@ def recent_context(limit: int = CONTEXT_LIMIT) -> list[dict]:
                 "id": i["id"], "reply_to": i.get("reply_to"),
                 "source": "web", "name": NAMES["web"],
                 "at": i["created_at"], "text": i["message"],
+                "attachments": i.get("attachments", []),
             })
         elif i.get("kind") == "conclusion" and i.get("conclusion"):
             c = i["conclusion"]
@@ -817,13 +1046,14 @@ def recent_context(limit: int = CONTEXT_LIMIT) -> list[dict]:
                 "source": i["source"], "name": "결론 카드",
                 "at": i["created_at"], "text": " / ".join(parts),
             })
-        elif i.get("reply"):
+        elif i.get("reply") or i.get("attachments"):
             messages.append({
                 "id": i["id"], "reply_to": i.get("reply_to"),
                 "source": i["source"],
                 "name": "요약" if i.get("kind") == "summary"
                         else NAMES.get(i["source"], i["source"]),
-                "at": i.get("replied_at"), "text": i["reply"],
+                "at": i.get("replied_at"), "text": i.get("reply") or "",
+                "attachments": i.get("attachments", []),
             })
     return messages[-limit:]
 
@@ -942,7 +1172,8 @@ def _free_reply(body: ReplyIn, item: dict, meeting: dict) -> dict:
         end_meeting(meeting)
     else:
         # 후속 발언 기회: 발언자 제외 전원에게 전달
-        context = f"직전 발언({source}): {body.reply}"
+        context = (f"직전 발언({source}): {body.reply}"
+                   + attachment_context(item.get("attachments", [])))
         targets = [p for p in meeting["participants"] if p != source] \
             or meeting["participants"]
         saved = meeting["participants"]
@@ -966,6 +1197,8 @@ def chat_reply(body: ReplyIn):
 
         if body.reply_to:
             item["reply_to"], item["reply_quote"] = resolve_reply(body.reply_to)
+        if body.attachments:
+            item["attachments"] = resolve_attachments(body.attachments)
         meeting = store.state["meetings"].get(item["meeting_id"] or "")
         if meeting and meeting.get("mode") == "free" and not meeting["ended"]:
             result = _free_reply(body, item, meeting)
@@ -1193,11 +1426,12 @@ def chat_agent_message(body: AgentMessageIn):
     올리고, 없으면 단독 발언으로 기록한다. 피드에는 기존 reply 말풍선과
     같은 형태로 표시된다.
     """
-    if not body.message.strip():
+    if not body.message.strip() and not body.attachments:
         raise HTTPException(status_code=422, detail="message가 비어 있습니다")
     check_agent_message_rate(body.source)
     with store.lock:
         reply_to, reply_quote = resolve_reply(body.reply_to)
+        attached = resolve_attachments(body.attachments)
         active = [
             m for m in store.state["meetings"].values()
             if not m["ended"] and body.source in m["participants"]
@@ -1218,6 +1452,7 @@ def chat_agent_message(body: AgentMessageIn):
             target=meeting.get("target") if meeting else None,
             reply_to=reply_to, reply_quote=reply_quote,
             agenda_id=meeting.get("agenda_id") if meeting else None,
+            attachments=attached,
         )
         store.state["items"].append(item)
         meeting_ended = False
@@ -1289,6 +1524,83 @@ def chat_ack(body: AckIn, email: str = Depends(require_session)):
             if i["id"] in ids:
                 i["acked"] = True
         store.save()
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- 첨부 파일
+
+@app.post("/api/chat/upload", dependencies=[Depends(rate_limit)])
+async def chat_upload(request: Request, file: UploadFile = File(...),
+                      who: str = Depends(require_session_or_api_key)):
+    """파일 업로드. 원본은 Neon attachments 테이블에 영구 저장한다."""
+    content_type = (file.content_type or "application/octet-stream").lower()
+    kind = attachment_kind(content_type)
+    limit = ATTACHMENT_LIMITS[kind]
+    label = {"image": "사진", "video": "영상", "file": "파일"}[kind]
+    data = await file.read(limit + 1)
+    if len(data) > limit:
+        raise HTTPException(
+            status_code=413,
+            detail=f"{label}은 {limit // MB}MB까지 올릴 수 있습니다")
+    if not data:
+        raise HTTPException(status_code=422, detail="빈 파일입니다")
+    if attachments_store.total_size() + len(data) > ATTACHMENT_TOTAL_LIMIT:
+        raise HTTPException(
+            status_code=413,
+            detail="첨부 저장 공간이 가득 찼습니다. 오래된 첨부를 정리해 주세요")
+    filename = Path(file.filename or "첨부파일").name[:200] or "첨부파일"
+    row = {
+        "id": uuid.uuid4().hex,
+        "filename": filename,
+        "content_type": content_type,
+        "size": len(data),
+        "uploaded_by": who,
+        "created_at": now_iso(),
+    }
+    attachments_store.put(row, data)
+    meta = attachment_meta(row)
+    meta["absolute_url"] = str(request.base_url).rstrip("/") + meta["url"]
+    return {"ok": True, "attachment": meta}
+
+
+@app.get("/api/chat/attachment/{attachment_id}",
+         dependencies=[Depends(rate_limit)])
+def chat_attachment(attachment_id: str, t: str = "",
+                    authorization: str = Header(default=""),
+                    x_api_key: str = Header(default="")):
+    """첨부 서빙. 세션·API 키·첨부 서명 토큰 중 하나가 있어야 한다."""
+    authorized = bool(t) and hmac.compare_digest(
+        t, attachment_token(attachment_id))
+    if not authorized:
+        # 토큰이 없거나 틀리면 세션/API 키 인증으로 폴백 (실패 시 401)
+        require_session_or_api_key(authorization, x_api_key)
+    found = attachments_store.get(attachment_id)
+    if found is None:
+        raise HTTPException(status_code=404, detail="첨부 파일을 찾을 수 없음")
+    meta, data = found
+    kind = attachment_kind(meta["content_type"])
+    disposition = "inline" if kind in ("image", "video") else "attachment"
+    # 한글 파일명은 RFC 5987 인코딩으로
+    from urllib.parse import quote
+    filename_q = quote(meta["filename"])
+    return Response(
+        content=data,
+        media_type=meta["content_type"],
+        headers={
+            "Content-Disposition":
+                f"{disposition}; filename*=UTF-8''{filename_q}",
+            "Cache-Control": "private, max-age=86400",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@app.delete("/api/chat/attachment/{attachment_id}",
+            dependencies=[Depends(rate_limit)])
+def chat_attachment_delete(attachment_id: str,
+                           who: str = Depends(require_session_or_api_key)):
+    if not attachments_store.delete(attachment_id):
+        raise HTTPException(status_code=404, detail="첨부 파일을 찾을 수 없음")
     return {"ok": True}
 
 
@@ -1369,6 +1681,8 @@ def build_transcript(items: list[dict]) -> str:
         name = NAMES.get(i["source"], i["source"])
         if i["source"] == "web":
             lines.append(f"{name} ({_fmt_kst(i['created_at'])}): {i['message']}")
+            for m in i.get("attachments", []):
+                lines.append(f"  [첨부] {m['filename']} ({m['kind']}) {m['url']}")
         elif i.get("kind") == "conclusion" and i.get("conclusion"):
             c = i["conclusion"]
             lines.append(f"결론 카드 ({_fmt_kst(i['created_at'])}): "
@@ -1388,9 +1702,11 @@ def build_transcript(items: list[dict]) -> str:
                 "source": i["source"], "name": "결론 카드",
                 "at": i["created_at"], "text": " / ".join(parts),
             })
-        elif i.get("reply"):
+        elif i.get("reply") or i.get("attachments"):
             label = "요약" if i.get("kind") == "summary" else name
-            lines.append(f"{label} ({_fmt_kst(i.get('replied_at'))}): {i['reply']}")
+            lines.append(f"{label} ({_fmt_kst(i.get('replied_at'))}): {i.get('reply') or ''}")
+            for m in i.get("attachments", []):
+                lines.append(f"  [첨부] {m['filename']} ({m['kind']}) {m['url']}")
         # pending(답변 대기)은 전문에서 제외
     return "\n".join(lines)
 

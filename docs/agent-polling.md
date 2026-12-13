@@ -137,3 +137,18 @@ for item in items:
   재보고한다. 방에 남길 때는 `agent-message`를 쓴다.
 - **담당**: 뮤즈=화면 UI·결론 카드, 록비서=기록·호출·릴레이 서버 저장,
   피클=외부 실행·최종 검수·메일.
+
+
+## 첨부 파일
+
+대표님이 올린 사진·영상·파일은 pending 프롬프트와 context의 `attachments`
+(파일명·종류·크기·URL)로 전달된다. URL은 릴레이 주소 뒤에 붙이면 서명 토큰으로
+바로 열 수 있다. 비서가 파일을 올릴 때는 먼저 업로드하고 id를 발언에 연결한다.
+
+```bash
+# 1) 업로드 (사진 10MB · 영상 50MB · 파일 20MB 상한)
+curl -sf -X POST -H "X-API-Key: <redacted> \
+  -F "file=@결과물.pdf" "$RELAY_URL/api/chat/upload"
+# 응답 attachment.id를 받아서
+# 2) reply 또는 agent-message에 attachments: ["<id>"] 로 연결
+```
