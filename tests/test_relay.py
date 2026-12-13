@@ -808,3 +808,29 @@ def test_clear_then_new_messages_visible(session_headers, monkeypatch):
     # 원본 전체는 에이전트 피드에 보존
     agent_feed = client.get("/api/chat/agent-feed", headers=API).json()
     assert agent_feed["total_items"] > len(feed["items"])
+
+
+def test_guide_download_counter_public_and_persistent():
+    # 로그인 없이 조회·증가. 인증 헤더 없이도 200이어야 한다(공개 카운터).
+    first = client.get("/api/public/guide-downloads")
+    assert first.status_code == 200
+    base = first.json()
+    assert base["total"] == 0 and base["today"] == 0
+
+    hit = client.post("/api/public/guide-downloads")
+    assert hit.status_code == 200
+    assert hit.json()["total"] == 1 and hit.json()["today"] == 1
+
+    client.post("/api/public/guide-downloads")
+    after = client.get("/api/public/guide-downloads").json()
+    assert after["total"] == 2 and after["today"] == 2
+
+    # 같은 저장소(state)에 남아 재시작 뒤에도 유지된다
+    assert main.store.state["guide_downloads"]["total"] == 2
+    assert main.store.state["guide_downloads"]["days"][after["day"]] == 2
+
+
+def test_healthz_reports_version():
+    body = client.get("/healthz").json()
+    assert body["ok"] is True
+    assert body["version"].startswith("2026.12.13")

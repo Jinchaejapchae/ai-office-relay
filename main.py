@@ -82,7 +82,8 @@ def now_iso() -> str:
 
 def _empty_state() -> dict:
     return {"items": [], "meetings": {}, "agendas": [],
-            "cleared_before_seq": 0, "cleared_at": None, "next_seq": 1}
+            "cleared_before_seq": 0, "cleared_at": None, "next_seq": 1,
+            "guide_downloads": {"total": 0, "days": {}}}
 
 
 def _ensure_state(state: dict) -> dict:
@@ -92,6 +93,16 @@ def _ensure_state(state: dict) -> dict:
     state.setdefault("agendas", [])
     state.setdefault("cleared_before_seq", 0)
     state.setdefault("cleared_at", None)
+    # 설치 가이드 PDF 다운로드 카운터(공개 집계). 기존 저장 데이터에는 없을 수 있다.
+    downloads = state.setdefault("guide_downloads", {"total": 0, "days": {}})
+    if not isinstance(downloads, dict):
+        downloads = state["guide_downloads"] = {"total": 0, "days": {}}
+    try:
+        downloads["total"] = int(downloads.get("total") or 0)
+    except (TypeError, ValueError):
+        downloads["total"] = 0
+    if not isinstance(downloads.get("days"), dict):
+        downloads["days"] = {}
     next_seq = state.get("next_seq") or 1
     for idx, item in enumerate(state["items"], start=1):
         item.setdefault("seq", idx)
@@ -590,9 +601,53 @@ def end_meeting(meeting: dict, consensus: bool = False) -> None:
             i["replied_at"] = now_iso()
 
 
+APP_VERSION = "2026.12.13-guide-counter"
+
+
 @app.get("/healthz")
 def healthz():
-    return {"ok": True, "storage": store.backend}
+    return {"ok": True, "storage": store.backend, "version": APP_VERSION}
+
+
+# ---------------------------------------------------------------- 공개 카운터
+# 설치 가이드 PDF 다운로드 수. 로그인 없이 읽고 올릴 수 있는 공개 집계이며,
+# 대화 상태와 같은 저장소(Postgres JSONB 또는 파일 폴백)에 영구 보존된다.
+
+def kst_day() -> str:
+    return datetime.now(KST).strftime("%Y-%m-%d")
+
+
+def guide_download_stats() -> dict:
+    downloads = store.state["guide_downloads"]
+    days = downloads.get("days") or {}
+    day = kst_day()
+    return {"total": int(downloads.get("total") or 0),
+            "today": int(days.get(day) or 0), "day": day}
+
+
+@app.get("/api/public/guide-downloads")
+def guide_downloads_get():
+    """설치 가이드 다운로드 누적·오늘 수 (공개, 인증 없음)."""
+    with store.lock:
+        _ensure_state(store.state)
+        return {"ok": True, **guide_download_stats()}
+
+
+@app.post("/api/public/guide-downloads", dependencies=[Depends(rate_limit)])
+def guide_downloads_hit():
+    """다운로드 1회 집계. 누적과 KST 날짜별로 1씩 올린다."""
+    with store.lock:
+        _ensure_state(store.state)
+        downloads = store.state["guide_downloads"]
+        day = kst_day()
+        days = downloads.setdefault("days", {})
+        downloads["total"] = int(downloads.get("total") or 0) + 1
+        days[day] = int(days.get(day) or 0) + 1
+        if len(days) > 400:
+            for old in sorted(days)[:-400]:
+                days.pop(old, None)
+        store.save()
+        return {"ok": True, **guide_download_stats()}
 
 
 @app.post("/api/auth/google", dependencies=[Depends(rate_limit)])
