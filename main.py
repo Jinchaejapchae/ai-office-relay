@@ -5,7 +5,8 @@
 자유 토론: 지시가 선택된 비서 전원에게 전달되고, 각 비서는 답하거나
 패스할 수 있다. 지목(@뮤즈 등) 우선 전달, 연속 발언 차단, 합의·상한 종료.
 
-- 에이전트 API(signal/pending/reply/claim/agent-feed/agent-message): X-API-Key 헤더 인증 (RELAY_SHARED_KEY)
+- 에이전트 API(signal/pending/reply/claim/agent-feed/agent-message/conclusion): X-API-Key 헤더 인증 (RELAY_SHARED_KEY)
+  conclusion은 회의 결론 카드(결정된 것/보류된 것/담당자/승인 필요 여부) 기록용.
   pending 응답에는 최근 대화 맥락(context, 최근 20개)이 함께 실린다.
   agent-message는 pending 없이 비서가 먼저 발언할 때 쓴다(대표님 초대 인사 등).
 - 대시보드 API(send/feed/ack/extend/end/clear/summarize): Google 로그인 후 발급된 세션 토큰 인증
@@ -25,7 +26,7 @@ import uuid
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Literal, Optional, Union
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -301,6 +302,16 @@ class AckIn(BaseModel):
     ids: list[str] = Field(default_factory=list)
 
 
+class ConclusionIn(BaseModel):
+    """회의 결론 카드. 회의 종료 시 담당 비서가 1장 고정한다."""
+    meeting_id: Optional[str] = None
+    source: Optional[Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt"]] = None
+    decided: list[str] = Field(default_factory=list, max_length=50)
+    held: list[str] = Field(default_factory=list, max_length=50)
+    owners: dict[str, str] = Field(default_factory=dict)
+    approval_needed: Union[bool, str] = False
+
+
 class AgentMessageIn(BaseModel):
     source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt"]
     message: str = Field(min_length=1, max_length=16000)
@@ -324,7 +335,7 @@ def new_item(**kwargs) -> dict:
         "id": uuid.uuid4().hex,
         "message": "",
         "source": "web",
-        "kind": "chat",  # chat | summary (요약 카드)
+        "kind": "chat",  # chat | summary (요약 카드) | conclusion (결론 카드)
         "status": "done",
         "reply": None,
         "passed": False,
@@ -339,6 +350,7 @@ def new_item(**kwargs) -> dict:
         "meeting_turns": None,
         "participants": [],
         "target": None,
+        "conclusion": None,
     }
     item.update(kwargs)
     return item
@@ -419,7 +431,9 @@ def free_prompt(meeting: dict, context: str) -> str:
         "규칙: 할 말이 있으면 먼저 POST /api/chat/claim 으로 손을 드세요. "
         "발언권 큐 맨 앞이거나 지목(@비서)받았을 때 발언할 수 있습니다. "
         "할 말이 없으면 pass=true로 패스하세요. "
-        "합의에 도달하면 consensus=true를 보내세요."
+        "발언할 때는 직전 의견에 무엇을 보태는지와 결론 후보 한 줄을 함께 제시하세요. "
+        "합의에 도달하면 consensus=true를 보내고, 회의 종료 후 결론 카드"
+        "(POST /api/chat/conclusion)를 남기세요."
     )
 
 
@@ -507,6 +521,7 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
             "claim_queue": [],
             "mentioned": mentioned,
             "last_activity": time.time(),
+            "conclusion_id": None,
         }
         store.state["meetings"][meeting_id] = meeting
         store.state["items"].append(
@@ -566,6 +581,17 @@ def recent_context(limit: int = CONTEXT_LIMIT) -> list[dict]:
             messages.append({
                 "source": "web", "name": NAMES["web"],
                 "at": i["created_at"], "text": i["message"],
+            })
+        elif i.get("kind") == "conclusion" and i.get("conclusion"):
+            c = i["conclusion"]
+            parts = []
+            if c.get("decided"):
+                parts.append("결정: " + "; ".join(c["decided"]))
+            if c.get("held"):
+                parts.append("보류: " + "; ".join(c["held"]))
+            messages.append({
+                "source": i["source"], "name": "결론 카드",
+                "at": i["created_at"], "text": " / ".join(parts),
             })
         elif i.get("reply"):
             messages.append({
@@ -741,6 +767,7 @@ def chat_reply(body: ReplyIn):
                         f"주제: {meeting['topic']}\n"
                         f"직전 의견({item['source']}): {body.reply}\n"
                         "흐름을 이어서 보완·반박·결론을 내주세요. "
+                        "직전 의견에 무엇을 보태는지와 결론 후보 한 줄을 함께 제시하세요. "
                         "합의에 도달하면 consensus=true를 보내세요."
                     )
                     next_item = queue_turn(meeting, next_index, prompt)
@@ -844,7 +871,35 @@ def feed_payload() -> dict:
         for m in meetings.values()
         if not m["ended"]
     ]
-    return {"items": store.state["items"], "active_meetings": active}
+    for entry in active:
+        m = meetings[entry["meeting_id"]]
+        entry["conclusion_missing"] = not m.get("conclusion_id")
+    conclusions = [i for i in store.state["items"]
+                   if i.get("kind") == "conclusion" and i.get("conclusion")]
+    latest_conclusion = None
+    if conclusions:
+        last = conclusions[-1]
+        latest_conclusion = {
+            "id": last["id"],
+            "meeting_id": last["meeting_id"],
+            "source": last["source"],
+            "created_at": last["created_at"],
+            **last["conclusion"],
+        }
+    ended = [
+        {
+            "meeting_id": m["meeting_id"],
+            "topic": m["topic"],
+            "participants": m["participants"],
+            "mode": m.get("mode", "free"),
+            "consensus": m["consensus"],
+            "conclusion_missing": not m.get("conclusion_id"),
+        }
+        for m in meetings.values() if m["ended"]
+    ]
+    return {"items": store.state["items"], "active_meetings": active,
+            "latest_conclusion": latest_conclusion,
+            "ended_meetings": ended[-5:]}
 
 
 @app.get("/api/chat/feed", dependencies=[Depends(rate_limit)])
@@ -933,6 +988,48 @@ def chat_agent_message(body: AgentMessageIn):
             "speech_count": speech_count, "meeting_ended": meeting_ended}
 
 
+@app.post("/api/chat/conclusion",
+          dependencies=[Depends(rate_limit), Depends(require_api_key)])
+def chat_conclusion(body: ConclusionIn):
+    """회의 결론 카드 기록. 피드 상단에 최신 카드 1장이 고정 표시된다."""
+    decided = [d.strip() for d in body.decided if d.strip()]
+    held = [h.strip() for h in body.held if h.strip()]
+    owners = {k.strip(): v.strip() for k, v in body.owners.items()
+              if k.strip() and v.strip()}
+    if not decided and not held:
+        raise HTTPException(status_code=422,
+                            detail="결정된 것 또는 보류된 것이 필요합니다")
+    with store.lock:
+        meeting = None
+        if body.meeting_id:
+            meeting = store.state["meetings"].get(body.meeting_id)
+            if meeting is None:
+                raise HTTPException(status_code=404, detail="회의를 찾을 수 없음")
+        conclusion = {
+            "decided": decided,
+            "held": held,
+            "owners": owners,
+            "approval_needed": body.approval_needed,
+        }
+        item = new_item(
+            message="", source=body.source or "muse", kind="conclusion",
+            status="done", acked=True, conclusion=conclusion,
+            meeting_id=meeting["meeting_id"] if meeting else None,
+            topic=meeting["topic"] if meeting else None,
+            participants=meeting["participants"] if meeting else [],
+        )
+        store.state["items"].append(item)
+        if meeting:
+            meeting["conclusion_id"] = item["id"]
+        store.save()
+    return {"ok": True, "id": item["id"],
+            "latest_conclusion": {"id": item["id"],
+                                  "meeting_id": item["meeting_id"],
+                                  "source": item["source"],
+                                  "created_at": item["created_at"],
+                                  **conclusion}}
+
+
 @app.post("/api/chat/ack", dependencies=[Depends(rate_limit)])
 def chat_ack(body: AckIn, email: str = Depends(require_session)):
     ids = set(body.ids)
@@ -975,8 +1072,25 @@ def build_transcript(items: list[dict]) -> str:
         name = NAMES.get(i["source"], i["source"])
         if i["source"] == "web":
             lines.append(f"{name} ({_fmt_kst(i['created_at'])}): {i['message']}")
+        elif i.get("kind") == "conclusion" and i.get("conclusion"):
+            c = i["conclusion"]
+            lines.append(f"결론 카드 ({_fmt_kst(i['created_at'])}): "
+                         f"결정 {c.get('decided', [])} / 보류 {c.get('held', [])} / "
+                         f"담당 {c.get('owners', {})} / "
+                         f"승인 필요 {c.get('approval_needed')}")
         elif i.get("passed"):
             lines.append(f"({name} 패스)")
+        elif i.get("kind") == "conclusion" and i.get("conclusion"):
+            c = i["conclusion"]
+            parts = []
+            if c.get("decided"):
+                parts.append("결정: " + "; ".join(c["decided"]))
+            if c.get("held"):
+                parts.append("보류: " + "; ".join(c["held"]))
+            messages.append({
+                "source": i["source"], "name": "결론 카드",
+                "at": i["created_at"], "text": " / ".join(parts),
+            })
         elif i.get("reply"):
             label = "요약" if i.get("kind") == "summary" else name
             lines.append(f"{label} ({_fmt_kst(i.get('replied_at'))}): {i['reply']}")

@@ -644,3 +644,81 @@ def test_agent_message_rate_limited_per_source():
     assert resp.headers.get("Retry-After")
     # 다른 비서는 영향 없음
     assert agent_message(source="pickle").status_code == 200
+
+
+# ---------------------------------------------------------------- 결론 카드
+
+def test_conclusion_requires_api_key():
+    resp = client.post("/api/chat/conclusion", json={"decided": ["결정"]})
+    assert resp.status_code == 401
+
+
+def test_conclusion_rejects_empty():
+    resp = client.post("/api/chat/conclusion", json={"decided": [], "held": []},
+                       headers=API)
+    assert resp.status_code == 422
+
+
+def test_conclusion_unknown_meeting_404():
+    resp = client.post("/api/chat/conclusion",
+                       json={"meeting_id": "nope", "decided": ["결정"]},
+                       headers=API)
+    assert resp.status_code == 404
+
+
+def test_conclusion_recorded_and_latest_in_feed(session_headers):
+    data = send(session_headers, message="운영안 회의")
+    mid = data["meeting_id"]
+    resp = client.post("/api/chat/conclusion", headers=API, json={
+        "meeting_id": mid, "source": "muse",
+        "decided": ["결론 카드 고정", "기본 참석 전원"],
+        "held": ["이모티콘 댓글"],
+        "owners": {"결론 카드 UI": "뮤즈", "서버 저장": "록비서"},
+        "approval_needed": True,
+    })
+    assert resp.status_code == 200, resp.text
+    feed = client.get("/api/chat/feed", headers=session_headers).json()
+    latest = feed["latest_conclusion"]
+    assert latest["decided"] == ["결론 카드 고정", "기본 참석 전원"]
+    assert latest["held"] == ["이모티콘 댓글"]
+    assert latest["owners"]["결론 카드 UI"] == "뮤즈"
+    assert latest["approval_needed"] is True
+    assert latest["meeting_id"] == mid
+    # agent-feed도 동일
+    agent_feed = client.get("/api/chat/agent-feed", headers=API).json()
+    assert agent_feed["latest_conclusion"]["id"] == latest["id"]
+    # 피드 항목으로도 기록
+    cards = [i for i in feed["items"] if i.get("kind") == "conclusion"]
+    assert len(cards) == 1
+
+
+def test_conclusion_approval_needed_string(session_headers):
+    resp = client.post("/api/chat/conclusion", headers=API, json={
+        "decided": ["진행"], "approval_needed": "예산 승인 필요",
+    })
+    assert resp.status_code == 200
+    assert resp.json()["latest_conclusion"]["approval_needed"] == "예산 승인 필요"
+
+
+def test_ended_meeting_conclusion_missing_flag(session_headers):
+    data = send(session_headers, message="카드 없는 회의")
+    mid = data["meeting_id"]
+    client.post("/api/chat/end", json={"meeting_id": mid},
+                headers=session_headers)
+    feed = client.get("/api/chat/feed", headers=session_headers).json()
+    ended = [m for m in feed["ended_meetings"] if m["meeting_id"] == mid]
+    assert ended and ended[0]["conclusion_missing"] is True
+    assert feed["latest_conclusion"] is None
+    # 카드 작성 후 플래그 해제
+    client.post("/api/chat/conclusion", headers=API,
+                json={"meeting_id": mid, "decided": ["결정"]})
+    feed = client.get("/api/chat/feed", headers=session_headers).json()
+    ended = [m for m in feed["ended_meetings"] if m["meeting_id"] == mid]
+    assert ended[0]["conclusion_missing"] is False
+
+
+def test_free_prompt_includes_speech_rule(session_headers):
+    send(session_headers, message="규칙 확인")
+    item = pending("muse")[0]
+    assert "직전 의견에 무엇을 보태는지" in item["message"]
+    assert "결론 후보 한 줄" in item["message"]

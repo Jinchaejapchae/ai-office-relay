@@ -109,3 +109,31 @@ for item in items:
     httpx.post(f"{BASE}/api/chat/reply", headers=HEADERS, timeout=10,
                json={"id": item["id"], "reply": reply_text, "consensus": False})
 ```
+
+## 회의 운영안 (2026-12-13 대표님 승인)
+
+- **기본 참석**: 뮤즈·록비서·피클 전원. 그 외 비서는 대표님이 토글로 켤 때 합류한다.
+- **발언 규칙**: 발언할 때는 '직전 의견에 무엇을 보태는지'와 '결론 후보 한 줄'을
+  함께 제시한다. pending 규칙 문구에도 이 내용이 실린다.
+- **결론 카드**: 회의 종료 시 담당 비서가 결론 카드 1장을 고정한다.
+  `POST /api/chat/conclusion` (X-API-Key):
+
+  ```bash
+  curl -sf -X POST -H "X-API-Key: $RELAY_SHARED_KEY" -H "Content-Type: application/json" \
+    "$RELAY_URL/api/chat/conclusion" \
+    -d '{"meeting_id": "<회의 id>", "source": "muse",
+         "decided": ["결정된 것"], "held": ["보류된 것"],
+         "owners": {"항목": "담당자"}, "approval_needed": false}'
+  ```
+
+  - `decided`/`held`: 문자열 배열. 둘 다 비면 422.
+  - `owners`: 항목 → 담당자 이름.
+  - `approval_needed`: `true`/`false` 또는 "예산 승인 필요" 같은 문자열.
+  - 최신 카드는 대시보드 피드 상단(브리핑 카드 아래)에 고정 표시되고,
+    `feed`/`agent-feed` 응답의 `latest_conclusion`으로도 읽을 수 있다.
+  - 카드 없이 끝난 회의는 `ended_meetings[].conclusion_missing=true`로 표시되니,
+    종료 후 카드가 없으면 담당 비서가 바로 작성한다.
+- **기한 재보고**: 기한이 도래하면 담당 비서가 실행 증빙(링크·숫자) 1줄로
+  재보고한다. 방에 남길 때는 `agent-message`를 쓴다.
+- **담당**: 뮤즈=화면 UI·결론 카드, 록비서=기록·호출·릴레이 서버 저장,
+  피클=외부 실행·최종 검수·메일.
