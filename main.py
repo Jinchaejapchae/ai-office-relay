@@ -1691,17 +1691,6 @@ def build_transcript(items: list[dict]) -> str:
                          f"승인 필요 {c.get('approval_needed')}")
         elif i.get("passed"):
             lines.append(f"({name} 패스)")
-        elif i.get("kind") == "conclusion" and i.get("conclusion"):
-            c = i["conclusion"]
-            parts = []
-            if c.get("decided"):
-                parts.append("결정: " + "; ".join(c["decided"]))
-            if c.get("held"):
-                parts.append("보류: " + "; ".join(c["held"]))
-            messages.append({
-                "source": i["source"], "name": "결론 카드",
-                "at": i["created_at"], "text": " / ".join(parts),
-            })
         elif i.get("reply") or i.get("attachments"):
             label = "요약" if i.get("kind") == "summary" else name
             lines.append(f"{label} ({_fmt_kst(i.get('replied_at'))}): {i.get('reply') or ''}")
