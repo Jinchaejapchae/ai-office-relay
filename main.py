@@ -822,7 +822,7 @@ def end_meeting(meeting: dict, consensus: bool = False) -> None:
             i["replied_at"] = now_iso()
 
 
-APP_VERSION = "2026.12.13-guide-counter"
+APP_VERSION = "2026.12.13-mid-join"
 
 
 @app.get("/healthz")
@@ -896,6 +896,18 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
             meeting = store.state["meetings"].get(body.meeting_id)
             if meeting is None:
                 raise HTTPException(status_code=404, detail="회의를 찾을 수 없음")
+            # 중간 합류: 개입 시 선택된 참가자 토글과 @지목된 비서를
+            # 진행 중 회의 참가자로 추가한다 (기존 참가자는 유지).
+            # participants를 명시하지 않은 개입은 기본값으로 기존 회의를
+            # 오염시키지 않도록 @지목만 합류시킨다.
+            selected = (list(body.participants)
+                        if "participants" in body.model_fields_set else [])
+            wanted = list(dict.fromkeys(
+                selected + find_mentions(body.message)))
+            added_participants = [a for a in wanted
+                                  if a not in meeting["participants"]]
+            meeting["participants"] = (list(meeting["participants"])
+                                       + added_participants)
             mentioned = [a for a in find_mentions(body.message)
                          if a in meeting["participants"]]
             store.state["items"].append(
@@ -926,6 +938,8 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
             store.save()
             return {"meeting_id": meeting["meeting_id"], "interjected": True,
                     "mentioned": mentioned, "reply_to": reply_to,
+                    "participants": list(meeting["participants"]),
+                    "added_participants": added_participants,
                     "agenda_id": meeting.get("agenda_id")}
 
         agenda = None

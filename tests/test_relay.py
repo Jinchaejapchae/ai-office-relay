@@ -938,3 +938,21 @@ def test_attachment_survives_clear_and_delete(session_headers):
     assert client.delete(f"/api/chat/attachment/{meta['id']}",
                          headers=API).status_code == 200
     assert client.get(meta["url"]).status_code == 404
+
+
+def test_interjection_adds_selected_and_mentioned_participants(session_headers):
+    result = send(session_headers, participants=["muse", "pickle", "rok"])
+    mid = result["meeting_id"]
+    assert pending("click") == [] and pending("butjjang") == []
+    # 토글로 클릭 선택 + @붓짱 지목으로 개입하면 둘 다 중간 합류한다
+    out = send(session_headers, message="@붓짱, 클릭도 같이 봐줘",
+               meeting_id=mid,
+               participants=["muse", "pickle", "rok", "click"])
+    assert out["added_participants"] == ["click", "butjjang"]
+    assert out["participants"] == ["muse", "pickle", "rok", "click", "butjjang"]
+    assert len(pending("click")) == 1
+    assert len(pending("butjjang")) == 1
+    assert pending("butjjang")[0]["mentioned"] == ["butjjang"]
+    feed = client.get("/api/chat/feed", headers=session_headers).json()
+    active = next(m for m in feed["active_meetings"] if m["meeting_id"] == mid)
+    assert active["participants"] == out["participants"]
