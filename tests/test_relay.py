@@ -833,7 +833,7 @@ def test_guide_download_counter_public_and_persistent():
 def test_healthz_reports_version():
     body = client.get("/healthz").json()
     assert body["ok"] is True
-    assert body["version"].startswith("2026.12.15")
+    assert body["version"].startswith("2026.12.16")
 # ---------------------------------------------------------------- 첨부 파일
 
 def upload(headers, name="photo.png", data=b"\x89PNG-fake", ctype="image/png"):
@@ -1031,3 +1031,30 @@ def test_nabdori_signal_mention_and_message(session_headers):
     resp = client.post("/api/chat/agent-message", headers=API,
                        json={"source": "nabdori", "message": "납돌이 왔어요"})
     assert resp.status_code == 200, resp.text
+
+
+def test_round_interjection_mention_calls_agent(session_headers):
+    sent = send(session_headers, message="진행해", mode="round",
+                participants=["muse", "pickle", "rok"])
+    # 첫 차례는 muse라 rok 차례는 아직 오지 않았다
+    assert pending("rok") == []
+    resp = client.post("/api/chat/send", headers=session_headers, json={
+        "message": "@록비서 답변 해줘", "meeting_id": sent["meeting_id"]})
+    assert resp.status_code == 200, resp.text
+    items = pending("rok")
+    assert len(items) == 1
+    assert "rok" in items[0]["mentioned"]
+    assert "답변 해줘" in items[0]["message"]
+    # 다시 지목해도 호출이 중복 생성되지 않는다
+    client.post("/api/chat/send", headers=session_headers, json={
+        "message": "@록비서!", "meeting_id": sent["meeting_id"]})
+    assert len(pending("rok")) == 1
+
+
+def test_agent_message_mention_calls_agent_standalone():
+    resp = agent_message(source="muse", message="@록비서 이관 부탁해요")
+    assert resp.status_code == 200, resp.text
+    items = pending("rok")
+    assert len(items) == 1
+    assert items[0]["meeting_id"] is None
+    assert "이관 부탁해요" in items[0]["message"]

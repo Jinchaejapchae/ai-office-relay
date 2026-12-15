@@ -812,6 +812,45 @@ def queue_free(meeting: dict, message: str, mentioned: list[str]) -> list[dict]:
     return created
 
 
+def queue_mentioned(meeting: Optional[dict], mentioned: list[str],
+                    prompt: str) -> list[dict]:
+    """@지목 호출: 차례와 관계없이 지목받은 비서에게 pending 호출을 만든다.
+
+    이미 pending이 있으면 새로 만들지 않고 지목 표시만 갱신한다.
+    meeting이 None이면 회의 밖 단독 호출로 만든다.
+    """
+    created = []
+    meeting_id = meeting["meeting_id"] if meeting else None
+    for agent in mentioned:
+        existing = [
+            i for i in store.state["items"]
+            if i["meeting_id"] == meeting_id
+            and i["source"] == agent
+            and i["status"] == "pending"
+        ]
+        if existing:
+            for i in existing:
+                i["mentioned"] = sorted(set(i.get("mentioned", [])) | {agent})
+            continue
+        item = new_item(
+            message=prompt,
+            source=agent,
+            status="pending",
+            mode=meeting.get("mode", "free") if meeting else "free",
+            mentioned=[agent],
+            meeting_id=meeting_id,
+            topic=meeting["topic"] if meeting else None,
+            turn_index=(meeting.get("speech_count", 0) + 1) if meeting else None,
+            meeting_turns=meeting["meeting_turns"] if meeting else None,
+            participants=meeting["participants"] if meeting else [agent],
+            target=meeting.get("target") if meeting else None,
+            agenda_id=meeting.get("agenda_id") if meeting else None,
+        )
+        store.state["items"].append(item)
+        created.append(item)
+    return created
+
+
 def free_prompt(meeting: dict, context: str) -> str:
     return (
         f"[자유 토론 발언 {meeting.get('speech_count', 0)}/{meeting['meeting_turns']}] "
@@ -840,7 +879,7 @@ def end_meeting(meeting: dict, consensus: bool = False) -> None:
             i["replied_at"] = now_iso()
 
 
-APP_VERSION = "2026.12.15-agenda-hide"
+APP_VERSION = "2026.12.16-mention-call"
 
 
 @app.get("/healthz")
@@ -953,6 +992,15 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
                     meeting, f"대표님: {message}" + quote_context(reply_quote)
                     + attachment_context(attached)),
                     mentioned)
+            elif mentioned:
+                # 순서제 회의에서도 대표님 @지목은 차례와 관계없이 바로 호출한다
+                queue_mentioned(meeting, mentioned, (
+                    f"대표님이 회의 중 직접 지목했습니다: {message}"
+                    + quote_context(reply_quote)
+                    + attachment_context(attached)
+                    + "\n차례를 기다리지 말고 바로 답해 주세요. "
+                    "합의에 도달하면 consensus=true를 보내세요."
+                ))
             store.save()
             return {"meeting_id": meeting["meeting_id"], "interjected": True,
                     "mentioned": mentioned, "reply_to": reply_to,
@@ -1520,6 +1568,13 @@ def chat_agent_message(body: AgentMessageIn):
                     and speech_count >= meeting["meeting_turns"]):
                 end_meeting(meeting)
                 meeting_ended = True
+        if mentioned and not meeting_ended:
+            # 비서 발언 속 @지목도 바로 호출로 이어지게 한다
+            queue_mentioned(meeting, mentioned, (
+                f"{NAMES[body.source]} 님이 지목했습니다:\n{body.message}"
+                + attachment_context(attached)
+                + "\n바로 답해 주세요."
+            ))
         store.save()
     return {"ok": True, "id": item["id"], "reply_to": reply_to,
             "meeting_id": meeting["meeting_id"] if meeting else None,
