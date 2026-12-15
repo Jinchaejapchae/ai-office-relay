@@ -128,6 +128,9 @@ def _ensure_state(state: dict) -> dict:
         agenda.setdefault("status", "waiting")
         agenda.setdefault("meeting_id", None)
         agenda.setdefault("invitees", [])
+        # 목록에서 지우기(soft delete): 데이터는 보존하고 표시만 숨긴다
+        agenda.setdefault("hidden", False)
+        agenda.setdefault("hidden_at", None)
     return state
 
 
@@ -602,6 +605,10 @@ class AgendaStatusIn(BaseModel):
     status: Literal["waiting", "active", "done"]
 
 
+class AgendaDeleteIn(BaseModel):
+    id: str
+
+
 # ---------------------------------------------------------------- 앱
 
 app = FastAPI(title="AI 비서실 릴레이")
@@ -711,11 +718,18 @@ def touch_display(item: dict) -> None:
     store.state["next_seq"] += 1
 
 
+def visible_agendas() -> list[dict]:
+    """목록에 표시할 안건. 숨김(soft delete) 안건은 데이터만 보존한다."""
+    _ensure_state(store.state)
+    return [a for a in store.state["agendas"] if not a.get("hidden")]
+
+
 def find_agenda(agenda_id: Optional[str]) -> Optional[dict]:
     if not agenda_id:
         return None
     _ensure_state(store.state)
-    return next((a for a in store.state["agendas"] if a["id"] == agenda_id), None)
+    return next((a for a in store.state["agendas"]
+                 if a["id"] == agenda_id and not a.get("hidden")), None)
 
 
 def set_agenda_status(agenda: Optional[dict], status: str,
@@ -826,7 +840,7 @@ def end_meeting(meeting: dict, consensus: bool = False) -> None:
             i["replied_at"] = now_iso()
 
 
-APP_VERSION = "2026.12.15-jolly-rename"
+APP_VERSION = "2026.12.15-agenda-hide"
 
 
 @app.get("/healthz")
@@ -1414,7 +1428,7 @@ def feed_payload(agent: bool = False) -> dict:
     return {"items": shown_items, "active_meetings": active,
             "latest_conclusion": latest_conclusion,
             "ended_meetings": ended[-5:],
-            "agendas": store.state["agendas"],
+            "agendas": visible_agendas(),
             "cleared_at": store.state.get("cleared_at"),
             "cleared_before_seq": store.state.get("cleared_before_seq", 0),
             "hidden_count": len(store.state["items"]) - len(visible_items()),
@@ -1662,10 +1676,12 @@ def chat_agenda_add(body: AgendaIn,
             "updated_at": now_iso(),
             "created_by": who,
             "invitees": list(dict.fromkeys(body.invitees)),
+            "hidden": False,
+            "hidden_at": None,
         }
         store.state["agendas"].append(agenda)
         store.save()
-    return {"ok": True, "agenda": agenda, "agendas": store.state["agendas"]}
+    return {"ok": True, "agenda": agenda, "agendas": visible_agendas()}
 
 
 @app.post("/api/chat/agenda/status", dependencies=[Depends(rate_limit)])
@@ -1677,7 +1693,28 @@ def chat_agenda_status(body: AgendaStatusIn,
             raise HTTPException(status_code=404, detail="안건을 찾을 수 없음")
         set_agenda_status(agenda, body.status)
         store.save()
-    return {"ok": True, "agenda": agenda, "agendas": store.state["agendas"]}
+    return {"ok": True, "agenda": agenda, "agendas": visible_agendas()}
+
+
+@app.post("/api/chat/agenda/delete", dependencies=[Depends(rate_limit)])
+def chat_agenda_delete(body: AgendaDeleteIn,
+                       who: str = Depends(require_session_or_api_key)):
+    """안건을 목록에서만 지운다(soft delete).
+
+    안건 레코드와 그 대화 메시지는 서버에 그대로 보존하고,
+    hidden 플래그로 목록 표시에서만 숨긴다.
+    """
+    with store.lock:
+        agenda = find_agenda(body.id)
+        if agenda is None:
+            raise HTTPException(status_code=404, detail="안건을 찾을 수 없음")
+        agenda["hidden"] = True
+        agenda["hidden_at"] = now_iso()
+        agenda["hidden_by"] = who
+        agenda["updated_at"] = now_iso()
+        store.save()
+    return {"ok": True, "hidden_id": agenda["id"],
+            "agendas": visible_agendas()}
 
 
 # ---------------------------------------------------------------- 비우기·요약

@@ -990,6 +990,38 @@ def test_agenda_items_survive_clear(session_headers):
     assert "일반 대화" not in texts   # 일반 대화는 비우기 기준선 적용
 
 
+def test_agenda_delete_hides_from_list_but_preserves_data(session_headers):
+    resp = client.post("/api/chat/agenda", headers=session_headers,
+                       json={"title": "지울 안건", "invitees": ["pickle"]})
+    agenda = resp.json()["agenda"]
+    send(session_headers, message="보존될 안건 대화",
+         participants=["muse"], agenda_id=agenda["id"])
+    # 인증 없이는 못 지운다
+    assert client.post("/api/chat/agenda/delete",
+                       json={"id": agenda["id"]}).status_code == 401
+    resp = client.post("/api/chat/agenda/delete", headers=session_headers,
+                       json={"id": agenda["id"]})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["hidden_id"] == agenda["id"]
+    assert resp.json()["agendas"] == []
+    # 목록에서는 사라지지만 안건 레코드와 대화는 서버에 그대로 남는다
+    feed = client.get("/api/chat/feed", headers=session_headers).json()
+    assert feed["agendas"] == []
+    texts = [(i["message"], i.get("agenda_id")) for i in feed["items"]
+             if i["source"] == "web"]
+    assert ("보존될 안건 대화", agenda["id"]) in texts
+    stored = next(a for a in main.store.state["agendas"]
+                  if a["id"] == agenda["id"])
+    assert stored["hidden"] is True and stored["hidden_at"]
+    # 이미 숨긴 안건은 다시 지울 수 없고, 새 회의도 붙일 수 없다
+    assert client.post("/api/chat/agenda/delete", headers=session_headers,
+                       json={"id": agenda["id"]}).status_code == 404
+    resp = client.post("/api/chat/send", headers=session_headers,
+                       json={"message": "x", "participants": ["muse"],
+                             "agenda_id": agenda["id"]})
+    assert resp.status_code == 404
+
+
 def test_nabdori_signal_mention_and_message(session_headers):
     resp = client.get("/api/chat/signal?source=nabdori", headers=API)
     assert resp.status_code == 200

@@ -164,3 +164,6 @@ curl -sf -X POST -H "X-API-Key: <redacted> \
   그 안건 대화만 보이고, 일반 대화로 돌아가면 일반 대화만 보인다.
   데이터는 삭제되지 않으며 안건 대화는 화면 비우기 후에도 복원된다.
 - pending의 context는 같은 안건 대화만 담는다.
+- 안건 목록에서 지우기는 soft delete다:
+  `POST /api/chat/agenda/delete {"id": "..."}` — 안건과 대화 데이터는
+  서버에 보존되고 목록 표시에서만 숨겨진다(`hidden` 플래그).
