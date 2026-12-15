@@ -833,7 +833,7 @@ def test_guide_download_counter_public_and_persistent():
 def test_healthz_reports_version():
     body = client.get("/healthz").json()
     assert body["ok"] is True
-    assert body["version"].startswith("2026.12.13")
+    assert body["version"].startswith("2026.12.15")
 # ---------------------------------------------------------------- 첨부 파일
 
 def upload(headers, name="photo.png", data=b"\x89PNG-fake", ctype="image/png"):
@@ -956,3 +956,46 @@ def test_interjection_adds_selected_and_mentioned_participants(session_headers):
     feed = client.get("/api/chat/feed", headers=session_headers).json()
     active = next(m for m in feed["active_meetings"] if m["meeting_id"] == mid)
     assert active["participants"] == out["participants"]
+
+
+# ------------------------------------------------ 안건 초대·분리·납돌이
+
+def test_agenda_invitees_join_and_get_mentioned(session_headers):
+    resp = client.post("/api/chat/agenda", headers=session_headers,
+                       json={"title": "피클 초대 안건",
+                             "invitees": ["pickle"]})
+    assert resp.status_code == 200, resp.text
+    agenda = resp.json()["agenda"]
+    assert agenda["invitees"] == ["pickle"]
+    result = send(session_headers, message="이 안건으로 회의 시작",
+                  participants=["muse"], agenda_id=agenda["id"])
+    assert "pickle" in result["delivered_to"]
+    assert "pickle" in result["mentioned"]
+    items = pending("pickle")
+    assert items and items[0]["agenda_id"] == agenda["id"]
+    assert "@피클" in items[0]["message"]
+
+
+def test_agenda_items_survive_clear(session_headers):
+    resp = client.post("/api/chat/agenda", headers=session_headers,
+                       json={"title": "복원 안건", "invitees": []})
+    agenda = resp.json()["agenda"]
+    send(session_headers, message="안건 대화", participants=["muse"],
+         agenda_id=agenda["id"])
+    send(session_headers, message="일반 대화", participants=["muse"])
+    client.post("/api/chat/clear", headers=session_headers, json={})
+    feed = client.get("/api/chat/feed", headers=session_headers).json()
+    texts = [i["message"] for i in feed["items"] if i["source"] == "web"]
+    assert "안건 대화" in texts       # 안건 대화는 복원용으로 남는다
+    assert "일반 대화" not in texts   # 일반 대화는 비우기 기준선 적용
+
+
+def test_nabdori_signal_mention_and_message(session_headers):
+    resp = client.get("/api/chat/signal?source=nabdori", headers=API)
+    assert resp.status_code == 200
+    send(session_headers, message="@납돌이 안녕", participants=["nabdori"])
+    items = pending("nabdori")
+    assert items and "nabdori" in items[0]["mentioned"]
+    resp = client.post("/api/chat/agent-message", headers=API,
+                       json={"source": "nabdori", "message": "납돌이 왔어요"})
+    assert resp.status_code == 200, resp.text
