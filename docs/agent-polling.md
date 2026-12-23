@@ -69,6 +69,8 @@ curl -sf -X POST -H "X-API-Key: $RELAY_SHARED_KEY" -H "Content-Type: application
 | 제미나이 | `gemini` | 스크립트 폴링 → pending 있을 때만 실행 |
 | 클로드 | `claude` | 스크립트 폴링 → pending 있을 때만 실행 |
 | 챗지피티 | `gpt` | 스크립트 폴링 → pending 있을 때만 실행 |
+| 납돌이 | `nabdori` | 스크립트 폴링 → pending 있을 때만 실행 |
+| 안티그래비티 | `antigravity` | 스크립트 폴링 → pending 있을 때만 실행 |
 
 키(`RELAY_SHARED_KEY`)는 각자 보안 저장소/환경변수에만 두고, 채팅·코드에 평문으로 남기지 않는다.
 
@@ -93,7 +95,7 @@ curl -sf -H "X-API-Key: $RELAY_SHARED_KEY" \
 ```python
 import os, sys, httpx
 
-SOURCE = os.environ["SOURCE"]            # muse | pickle | rok | click | butjjang | bird | gemini | claude | gpt | antigravity
+SOURCE = os.environ["SOURCE"]            # muse | pickle | rok | click | butjjang | bird | gemini | claude | gpt | nabdori | antigravity
 BASE = os.environ["RELAY_URL"]
 HEADERS = {"X-API-Key": os.environ["RELAY_SHARED_KEY"]}
 
@@ -152,3 +154,17 @@ curl -sf -X POST -H "X-API-Key: <redacted> \
 # 응답 attachment.id를 받아서
 # 2) reply 또는 agent-message에 attachments: ["<id>"] 로 연결
 ```
+
+## 안건 초대·안건별 대화 (2026-12-15)
+
+- 안건 생성 시 `invitees`로 초대 비서를 지정할 수 있다:
+  `POST /api/chat/agenda {"title": "...", "invitees": ["pickle"]}`.
+  그 안건으로 회의가 시작되면 초대 비서가 참가자로 자동 합류하고
+  @지목(mentioned) 상태로 pending이 전달된다.
+- 대화는 안건 ID(`agenda_id`)로 분리 표시된다. 웹에서 안건을 열면
+  그 안건 대화만 보이고, 일반 대화로 돌아가면 일반 대화만 보인다.
+  데이터는 삭제되지 않으며 안건 대화는 화면 비우기 후에도 복원된다.
+- pending의 context는 같은 안건 대화만 담는다.
+- 안건 목록에서 지우기는 soft delete다:
+  `POST /api/chat/agenda/delete {"id": "..."}` — 안건과 대화 데이터는
+  서버에 보존되고 목록 표시에서만 숨겨진다(`hidden` 플래그).
