@@ -93,7 +93,7 @@ curl -sf -H "X-API-Key: $RELAY_SHARED_KEY" \
 ```python
 import os, sys, httpx
 
-SOURCE = os.environ["SOURCE"]            # muse | pickle | rok | click | butjjang | bird | gemini | claude | gpt
+SOURCE = os.environ["SOURCE"]            # muse | pickle | rok | click | butjjang | bird | gemini | claude | gpt | antigravity
 BASE = os.environ["RELAY_URL"]
 HEADERS = {"X-API-Key": os.environ["RELAY_SHARED_KEY"]}
 

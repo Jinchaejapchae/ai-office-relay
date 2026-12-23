@@ -956,3 +956,10 @@ def test_interjection_adds_selected_and_mentioned_participants(session_headers):
     feed = client.get("/api/chat/feed", headers=session_headers).json()
     active = next(m for m in feed["active_meetings"] if m["meeting_id"] == mid)
     assert active["participants"] == out["participants"]
+
+
+def test_antigravity_is_accepted_source(client=None):
+    from fastapi.testclient import TestClient
+    import main
+    assert "antigravity" in main.AGENTS and main.NAMES["antigravity"] == "안티그래비티"
+    assert main.MENTION_PATTERNS["antigravity"].search("@안티그래비티 도와줘")
