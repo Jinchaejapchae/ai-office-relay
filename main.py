@@ -1,9 +1,9 @@
 """AI 비서실 릴레이 서버.
 
-대표님(web)과 비서 9명(muse, pickle, rok, click, butjjang, bird, gemini, claude, gpt)이 한 방에서 대화하는 중계 서버.
+대표님(web)과 비서 11명(muse, pickle, rok, click, butjjang, bird, gemini, claude, gpt, nabdori, antigravity)이 한 방에서 대화하는 중계 서버.
 회의 방식은 자유 토론(free, 기본)과 순서제(round)를 지원한다.
 자유 토론: 지시가 선택된 비서 전원에게 전달되고, 각 비서는 답하거나
-패스할 수 있다. 지목(@뮤즈 등) 우선 전달, 연속 발언 차단, 합의·상한 종료.
+패스할 수 있다. 지목(@졸리 등) 우선 전달, 연속 발언 차단, 합의·상한 종료.
 
 - 에이전트 API(signal/pending/reply/claim/agent-feed/agent-message/conclusion): X-API-Key 헤더 인증 (RELAY_SHARED_KEY)
   conclusion은 회의 결론 카드(결정된 것/보류된 것/담당자/승인 필요 여부) 기록용.
@@ -38,10 +38,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, model_validator
 
-AGENTS = ("muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt")
-NAMES = {"web": "대표님", "muse": "뮤즈", "pickle": "피클", "rok": "록비서",
+AGENTS = ("muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori", "antigravity")
+NAMES = {"web": "대표님", "muse": "졸리", "pickle": "피클", "rok": "록비서",
          "click": "클릭", "butjjang": "붓짱", "bird": "버드", "gemini": "제미나이",
-         "claude": "클로드", "gpt": "챗지피티"}
+         "claude": "클로드", "gpt": "챗지피티", "nabdori": "납돌이", "antigravity": "안티그래비티"}
 MAX_TURNS = 30
 DEFAULT_TURNS = {"free": 12, "round": 8}
 MAX_ITEMS = 1000
@@ -55,7 +55,7 @@ ATTACHMENT_TOTAL_LIMIT = 400 * MB  # 전체 첨부 합계 상한
 MAX_ATTACHMENTS_PER_MESSAGE = 10
 
 MENTION_PATTERNS = {
-    "muse": re.compile(r"@(뮤즈|muse)\b", re.IGNORECASE),
+    "muse": re.compile(r"@(졸리|뮤즈|muse)\b", re.IGNORECASE),
     "pickle": re.compile(r"@(피클|pickle)\b", re.IGNORECASE),
     "rok": re.compile(r"@(록비서|rok)\b", re.IGNORECASE),
     "click": re.compile(r"@(클릭|click)\b", re.IGNORECASE),
@@ -64,6 +64,8 @@ MENTION_PATTERNS = {
     "gemini": re.compile(r"@(제미나이|gemini)\b", re.IGNORECASE),
     "claude": re.compile(r"@(클로드|claude)\b", re.IGNORECASE),
     "gpt": re.compile(r"@(챗지피티|gpt|chatgpt)\b", re.IGNORECASE),
+    "nabdori": re.compile(r"@(납돌이|nabdori)\b", re.IGNORECASE),
+    "antigravity": re.compile(r"@(안티그래비티|안티|antigravity)\b", re.IGNORECASE),
 }
 
 
@@ -126,6 +128,10 @@ def _ensure_state(state: dict) -> dict:
     for agenda in state["agendas"]:
         agenda.setdefault("status", "waiting")
         agenda.setdefault("meeting_id", None)
+        agenda.setdefault("invitees", [])
+        # 목록에서 지우기(soft delete): 데이터는 보존하고 표시만 숨긴다
+        agenda.setdefault("hidden", False)
+        agenda.setdefault("hidden_at", None)
     return state
 
 
@@ -511,13 +517,13 @@ class SendIn(BaseModel):
     message: str = Field(default="", max_length=8000)
     attachments: list[str] = Field(default_factory=list,
                                    max_length=MAX_ATTACHMENTS_PER_MESSAGE)
-    participants: list[Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt"]] = Field(
+    participants: list[Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori", "antigravity"]] = Field(
         default=["muse", "pickle", "rok"], min_length=1
     )
     # free: 자유 토론(발언 수 상한), round: 순서제(턴 수)
     mode: Literal["free", "round"] = "free"
     meeting_turns: Optional[int] = Field(default=None, ge=1, le=MAX_TURNS)
-    target: Optional[Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt"]] = None
+    target: Optional[Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori", "antigravity"]] = None
     # 진행 중 회의에 대표님이 끼어들 때 기존 meeting_id 지정
     meeting_id: Optional[str] = None
     # 말풍선 답글: 원본 메시지 id
@@ -564,7 +570,7 @@ class ClaimIn(BaseModel):
     # meeting_id 또는 item_id 중 하나로 회의 특정
     meeting_id: Optional[str] = None
     item_id: Optional[str] = None
-    source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt"]
+    source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori", "antigravity"]
 
 
 class AckIn(BaseModel):
@@ -574,7 +580,7 @@ class AckIn(BaseModel):
 class ConclusionIn(BaseModel):
     """회의 결론 카드. 회의 종료 시 담당 비서가 1장 고정한다."""
     meeting_id: Optional[str] = None
-    source: Optional[Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt"]] = None
+    source: Optional[Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori", "antigravity"]] = None
     decided: list[str] = Field(default_factory=list, max_length=50)
     held: list[str] = Field(default_factory=list, max_length=50)
     owners: dict[str, str] = Field(default_factory=dict)
@@ -582,7 +588,7 @@ class ConclusionIn(BaseModel):
 
 
 class AgentMessageIn(BaseModel):
-    source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt"]
+    source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori", "antigravity"]
     message: str = Field(default="", max_length=16000)
     reply_to: Optional[str] = None
     attachments: list[str] = Field(default_factory=list,
@@ -591,11 +597,17 @@ class AgentMessageIn(BaseModel):
 
 class AgendaIn(BaseModel):
     title: str = Field(min_length=1, max_length=300)
+    # 안건으로 회의 시작 시 바로 초대할 비서들 (참가자로 켜지고 @지목 전달)
+    invitees: list[Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori", "antigravity"]] = Field(default_factory=list)
 
 
 class AgendaStatusIn(BaseModel):
     id: str
     status: Literal["waiting", "active", "done"]
+
+
+class AgendaDeleteIn(BaseModel):
+    id: str
 
 
 # ---------------------------------------------------------------- 앱
@@ -707,11 +719,18 @@ def touch_display(item: dict) -> None:
     store.state["next_seq"] += 1
 
 
+def visible_agendas() -> list[dict]:
+    """목록에 표시할 안건. 숨김(soft delete) 안건은 데이터만 보존한다."""
+    _ensure_state(store.state)
+    return [a for a in store.state["agendas"] if not a.get("hidden")]
+
+
 def find_agenda(agenda_id: Optional[str]) -> Optional[dict]:
     if not agenda_id:
         return None
     _ensure_state(store.state)
-    return next((a for a in store.state["agendas"] if a["id"] == agenda_id), None)
+    return next((a for a in store.state["agendas"]
+                 if a["id"] == agenda_id and not a.get("hidden")), None)
 
 
 def set_agenda_status(agenda: Optional[dict], status: str,
@@ -794,6 +813,45 @@ def queue_free(meeting: dict, message: str, mentioned: list[str]) -> list[dict]:
     return created
 
 
+def queue_mentioned(meeting: Optional[dict], mentioned: list[str],
+                    prompt: str) -> list[dict]:
+    """@지목 호출: 차례와 관계없이 지목받은 비서에게 pending 호출을 만든다.
+
+    이미 pending이 있으면 새로 만들지 않고 지목 표시만 갱신한다.
+    meeting이 None이면 회의 밖 단독 호출로 만든다.
+    """
+    created = []
+    meeting_id = meeting["meeting_id"] if meeting else None
+    for agent in mentioned:
+        existing = [
+            i for i in store.state["items"]
+            if i["meeting_id"] == meeting_id
+            and i["source"] == agent
+            and i["status"] == "pending"
+        ]
+        if existing:
+            for i in existing:
+                i["mentioned"] = sorted(set(i.get("mentioned", [])) | {agent})
+            continue
+        item = new_item(
+            message=prompt,
+            source=agent,
+            status="pending",
+            mode=meeting.get("mode", "free") if meeting else "free",
+            mentioned=[agent],
+            meeting_id=meeting_id,
+            topic=meeting["topic"] if meeting else None,
+            turn_index=(meeting.get("speech_count", 0) + 1) if meeting else None,
+            meeting_turns=meeting["meeting_turns"] if meeting else None,
+            participants=meeting["participants"] if meeting else [agent],
+            target=meeting.get("target") if meeting else None,
+            agenda_id=meeting.get("agenda_id") if meeting else None,
+        )
+        store.state["items"].append(item)
+        created.append(item)
+    return created
+
+
 def free_prompt(meeting: dict, context: str) -> str:
     return (
         f"[자유 토론 발언 {meeting.get('speech_count', 0)}/{meeting['meeting_turns']}] "
@@ -822,7 +880,7 @@ def end_meeting(meeting: dict, consensus: bool = False) -> None:
             i["replied_at"] = now_iso()
 
 
-APP_VERSION = "2026.12.13-mid-join"
+APP_VERSION = "2026.12.16-mention-call"
 
 
 @app.get("/healthz")
@@ -935,6 +993,15 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
                     meeting, f"대표님: {message}" + quote_context(reply_quote)
                     + attachment_context(attached)),
                     mentioned)
+            elif mentioned:
+                # 순서제 회의에서도 대표님 @지목은 차례와 관계없이 바로 호출한다
+                queue_mentioned(meeting, mentioned, (
+                    f"대표님이 회의 중 직접 지목했습니다: {message}"
+                    + quote_context(reply_quote)
+                    + attachment_context(attached)
+                    + "\n차례를 기다리지 말고 바로 답해 주세요. "
+                    "합의에 도달하면 consensus=true를 보내세요."
+                ))
             store.save()
             return {"meeting_id": meeting["meeting_id"], "interjected": True,
                     "mentioned": mentioned, "reply_to": reply_to,
@@ -950,9 +1017,16 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
         participants = list(dict.fromkeys(body.participants))
         if body.target:
             participants = [body.target]
+        invitees = []
+        if agenda and not body.target:
+            invitees = [a for a in agenda.get("invitees", [])
+                        if a in AGENTS]
+            participants = list(dict.fromkeys(participants + invitees))
         turns = body.meeting_turns or DEFAULT_TURNS[body.mode]
         meeting_id = uuid.uuid4().hex
         mentioned = [a for a in find_mentions(body.message) if a in participants]
+        # 초대 비서는 @지목받은 것으로 전달돼 바로 합류한다
+        mentioned = list(dict.fromkeys(mentioned + invitees))
         meeting = {
             "meeting_id": meeting_id,
             "topic": message,
@@ -989,6 +1063,9 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
         )
         if body.mode == "free":
             agenda_line = f"\n[안건] {agenda['title']}" if agenda else ""
+            if invitees:
+                agenda_line += "\n[초대] " + " ".join(
+                    f"@{NAMES[a]}" for a in invitees) + " 님, 이 안건 회의에 초대됐습니다. 바로 합류해 주세요."
             created = queue_free(
                 meeting,
                 free_prompt(meeting, f"대표님 지시: {message}"
@@ -1011,6 +1088,9 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
             prompt = message
         if agenda:
             prompt += f"\n[안건] {agenda['title']}"
+        if invitees:
+            prompt += "\n[초대] " + " ".join(
+                f"@{NAMES[a]}" for a in invitees) + " 님, 이 안건 회의에 초대됐습니다."
         prompt += quote_context(reply_quote)
         prompt += attachment_context(attached)
         first = queue_turn(meeting, 1, prompt)
@@ -1022,7 +1102,7 @@ def chat_send(body: SendIn, email: str = Depends(require_session)):
 
 
 @app.get("/api/chat/signal", dependencies=[Depends(rate_limit), Depends(require_api_key)])
-def chat_signal(source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt"]):
+def chat_signal(source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori", "antigravity"]):
     count = sum(
         1
         for i in store.state["items"]
@@ -1034,13 +1114,15 @@ def chat_signal(source: Literal["muse", "pickle", "rok", "click", "butjjang", "b
 CONTEXT_LIMIT = 20
 
 
-def recent_context(limit: int = CONTEXT_LIMIT) -> list[dict]:
+def recent_context(limit: int = CONTEXT_LIMIT, agenda_id=None) -> list[dict]:
     """최근 대화 맥락. 비서가 직전 발언들을 보고 답할 수 있게 pending에 동봉.
 
     대표님 지시와 비서 발언(요약 카드 포함)만 담고, 패스·답변 대기는 제외한다.
     """
     messages = []
     for i in visible_items():
+        if agenda_id is not None and i.get("agenda_id") != agenda_id:
+            continue
         if i["source"] == "web":
             messages.append({
                 "id": i["id"], "reply_to": i.get("reply_to"),
@@ -1073,7 +1155,7 @@ def recent_context(limit: int = CONTEXT_LIMIT) -> list[dict]:
 
 
 @app.get("/api/chat/pending", dependencies=[Depends(rate_limit), Depends(require_api_key)])
-def chat_pending(source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt"]):
+def chat_pending(source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori", "antigravity"]):
     items = [
         i
         for i in store.state["items"]
@@ -1081,7 +1163,8 @@ def chat_pending(source: Literal["muse", "pickle", "rok", "click", "butjjang", "
     ]
     # 지목받은 항목 우선
     items.sort(key=lambda i: 0 if source in i.get("mentioned", []) else 1)
-    return {"items": items, "context": recent_context()}
+    return {"items": items, "context": recent_context(
+        agenda_id=items[0].get("agenda_id") if items else None)}
 
 
 @app.post("/api/chat/claim", dependencies=[Depends(rate_limit), Depends(require_api_key)])
@@ -1334,7 +1417,11 @@ def chat_end(body: EndIn, email: str = Depends(require_session)):
 
 def feed_payload(agent: bool = False) -> dict:
     _ensure_state(store.state)
-    shown_items = store.state["items"] if agent else visible_items()
+    # 안건 대화는 화면 비우기와 무관하게 보존·복원된다(안건별 분리 표시).
+    # 일반 대화(agenda_id 없음)만 비우기 기준선을 따른다.
+    shown_items = store.state["items"] if agent else [
+        i for i in store.state["items"]
+        if is_visible(i) or i.get("agenda_id")]
     meetings = store.state["meetings"]
     active = [
         {
@@ -1390,7 +1477,7 @@ def feed_payload(agent: bool = False) -> dict:
     return {"items": shown_items, "active_meetings": active,
             "latest_conclusion": latest_conclusion,
             "ended_meetings": ended[-5:],
-            "agendas": store.state["agendas"],
+            "agendas": visible_agendas(),
             "cleared_at": store.state.get("cleared_at"),
             "cleared_before_seq": store.state.get("cleared_before_seq", 0),
             "hidden_count": len(store.state["items"]) - len(visible_items()),
@@ -1482,6 +1569,13 @@ def chat_agent_message(body: AgentMessageIn):
                     and speech_count >= meeting["meeting_turns"]):
                 end_meeting(meeting)
                 meeting_ended = True
+        if mentioned and not meeting_ended:
+            # 비서 발언 속 @지목도 바로 호출로 이어지게 한다
+            queue_mentioned(meeting, mentioned, (
+                f"{NAMES[body.source]} 님이 지목했습니다:\n{body.message}"
+                + attachment_context(attached)
+                + "\n바로 답해 주세요."
+            ))
         store.save()
     return {"ok": True, "id": item["id"], "reply_to": reply_to,
             "meeting_id": meeting["meeting_id"] if meeting else None,
@@ -1517,6 +1611,7 @@ def chat_conclusion(body: ConclusionIn):
             meeting_id=meeting["meeting_id"] if meeting else None,
             topic=meeting["topic"] if meeting else None,
             participants=meeting["participants"] if meeting else [],
+            agenda_id=meeting.get("agenda_id") if meeting else None,
         )
         store.state["items"].append(item)
         if meeting:
@@ -1636,10 +1731,13 @@ def chat_agenda_add(body: AgendaIn,
             "created_at": now_iso(),
             "updated_at": now_iso(),
             "created_by": who,
+            "invitees": list(dict.fromkeys(body.invitees)),
+            "hidden": False,
+            "hidden_at": None,
         }
         store.state["agendas"].append(agenda)
         store.save()
-    return {"ok": True, "agenda": agenda, "agendas": store.state["agendas"]}
+    return {"ok": True, "agenda": agenda, "agendas": visible_agendas()}
 
 
 @app.post("/api/chat/agenda/status", dependencies=[Depends(rate_limit)])
@@ -1651,7 +1749,28 @@ def chat_agenda_status(body: AgendaStatusIn,
             raise HTTPException(status_code=404, detail="안건을 찾을 수 없음")
         set_agenda_status(agenda, body.status)
         store.save()
-    return {"ok": True, "agenda": agenda, "agendas": store.state["agendas"]}
+    return {"ok": True, "agenda": agenda, "agendas": visible_agendas()}
+
+
+@app.post("/api/chat/agenda/delete", dependencies=[Depends(rate_limit)])
+def chat_agenda_delete(body: AgendaDeleteIn,
+                       who: str = Depends(require_session_or_api_key)):
+    """안건을 목록에서만 지운다(soft delete).
+
+    안건 레코드와 그 대화 메시지는 서버에 그대로 보존하고,
+    hidden 플래그로 목록 표시에서만 숨긴다.
+    """
+    with store.lock:
+        agenda = find_agenda(body.id)
+        if agenda is None:
+            raise HTTPException(status_code=404, detail="안건을 찾을 수 없음")
+        agenda["hidden"] = True
+        agenda["hidden_at"] = now_iso()
+        agenda["hidden_by"] = who
+        agenda["updated_at"] = now_iso()
+        store.save()
+    return {"ok": True, "hidden_id": agenda["id"],
+            "agendas": visible_agendas()}
 
 
 # ---------------------------------------------------------------- 비우기·요약
@@ -1716,9 +1835,9 @@ def build_transcript(items: list[dict]) -> str:
 
 @app.post("/api/chat/summarize", dependencies=[Depends(rate_limit)])
 def chat_summarize(email: str = Depends(require_session)):
-    """요약 요청: 대화 전문을 담아 뮤즈에게 pending으로 전달.
+    """요약 요청: 대화 전문을 담아 졸리에게 pending으로 전달.
 
-    뮤즈가 reply로 요약을 보내면 피드에 kind=summary 카드로 표시된다.
+    졸리가 reply로 요약을 보내면 피드에 kind=summary 카드로 표시된다.
     """
     with store.lock:
         existing = next(
