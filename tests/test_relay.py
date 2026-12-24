@@ -1379,3 +1379,58 @@ def test_mention_only_mode_blocks_unmentioned_and_stops_auto_chaining(session_he
     # After all 4 reply, still zero auto-chaining
     for agent in ("muse", "gemini", "claude", "antigravity"):
         assert pending(agent) == []
+
+
+def test_lead_delegation_muse_hands_off_and_summarizes_once(session_headers):
+    # 1. Lee sends general instruction without @ -> only Muse wakes up
+    r0 = client.post(
+        "/api/chat/send",
+        headers=session_headers,
+        json={
+            "message": "리만 가설 시각화 HTML 만들어줘",
+            "participants": ["muse", "gemini", "claude", "antigravity"],
+            "mode": "free",
+            "mention_only": True,
+        },
+    )
+    assert r0.status_code == 200
+    assert len(pending("muse")) == 1
+    assert pending("antigravity") == []
+    assert pending("claude") == []
+
+    # 2. Muse delegates to @안티그래비티 only -> ONLY Antigravity wakes up (Claude/Gemini stay silent)
+    m_id = pending("muse")[0]["id"]
+    r_m = client.post(
+        "/api/chat/reply",
+        headers=API,
+        json={"id": m_id, "reply": "@안티그래비티 리만 가설 인터랙티브 HTML 시각화 만들어서 보고해줘!"},
+    )
+    assert r_m.status_code == 200
+    assert r_m.json()["delegated"] == ["antigravity"]
+    assert len(pending("antigravity")) == 1
+    assert pending("claude") == []
+    assert pending("gemini") == []
+    assert pending("muse") == []
+
+    # 3. Antigravity finishes and reports -> Muse automatically wakes ONCE to summarize for Lee
+    a_id = pending("antigravity")[0]["id"]
+    r_a = client.post(
+        "/api/chat/reply",
+        headers=API,
+        json={"id": a_id, "reply": "시각화 HTML 완성했습니다!"},
+    )
+    assert r_a.status_code == 200
+    assert pending("antigravity") == []
+    assert pending("claude") == []
+    assert len(pending("muse")) == 1
+
+    # 4. Muse posts final summary without new @mentions -> everyone stops cleanly (zero infinite loop)
+    m2_id = pending("muse")[0]["id"]
+    r_m2 = client.post(
+        "/api/chat/reply",
+        headers=API,
+        json={"id": m2_id, "reply": "대표님, 안티그래비티가 시각화 HTML을 완성했습니다. 오른쪽 탭에서 확인해 보세요!"},
+    )
+    assert r_m2.status_code == 200
+    for agent in ("muse", "gemini", "claude", "antigravity"):
+        assert pending(agent) == []
