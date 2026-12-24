@@ -1160,3 +1160,102 @@ def test_sse_events_pushes_immediately_on_store_save():
         await gen.aclose()
 
     asyncio.run(_run())
+
+
+def test_room_isolation_feed_context_and_clear(session_headers):
+    r1 = client.post(
+        "/api/chat/send",
+        headers=session_headers,
+        json={"message": "lee 방 비밀 메모", "participants": ["gemini"], "room": "lee", "sender_name": "대표님"},
+    )
+    assert r1.status_code == 200
+    r2 = client.post(
+        "/api/chat/send",
+        headers=session_headers,
+        json={"message": "와이프 방 저녁 메뉴", "participants": ["gemini"], "room": "wife", "sender_name": "와이프"},
+    )
+    assert r2.status_code == 200
+
+    lee_feed = client.get("/api/chat/feed?room=lee", headers=session_headers).json()
+    wife_feed = client.get("/api/chat/feed?room=wife", headers=session_headers).json()
+
+    lee_texts = [i.get("message", "") for i in lee_feed["items"]]
+    wife_texts = [i.get("message", "") for i in wife_feed["items"]]
+    assert any("lee 방 비밀 메모" in t for t in lee_texts)
+    assert not any("와이프 방 저녁 메뉴" in t for t in lee_texts)
+    assert any("와이프 방 저녁 메뉴" in t for t in wife_texts)
+    assert not any("lee 방 비밀 메모" in t for t in wife_texts)
+    assert len(lee_feed["active_meetings"]) == 1
+    assert len(wife_feed["active_meetings"]) == 1
+
+    # Clearing wife room must NOT clear lee room
+    clr = client.post("/api/chat/clear?room=wife", headers=session_headers)
+    assert clr.status_code == 200
+    assert len(client.get("/api/chat/feed?room=wife", headers=session_headers).json()["items"]) == 0
+    assert len(client.get("/api/chat/feed?room=lee", headers=session_headers).json()["items"]) >= 1
+
+
+def test_cloud_responder_handles_configured_agents_only(session_headers, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-test-key")
+    monkeypatch.setenv("CLOUD_AGENTS", "gemini,antigravity")
+    called = []
+
+    def fake_gemini(source, item, ctx_lines):
+        called.append(source)
+        return f"{source} 클라우드 즉답 완료"
+
+    monkeypatch.setattr(main.cloud_responder, "_call_gemini", fake_gemini)
+    r = client.post(
+        "/api/chat/send",
+        headers=session_headers,
+        json={"message": "다들 안녕", "participants": ["gemini", "claude"], "room": "wife"},
+    )
+    assert r.status_code == 200
+
+    # Wait briefly for daemon thread to finish gemini reply
+    deadline = main.time.time() + 2.0
+    while main.time.time() < deadline:
+        feed = client.get("/api/chat/feed?room=wife", headers=session_headers).json()
+        done_gemini = [i for i in feed["items"] if i["source"] == "gemini" and i["status"] == "done"]
+        if done_gemini:
+            break
+        main.time.sleep(0.05)
+
+    assert "gemini" in called
+    assert "claude" not in called  # claude remains for MacBook CLI (hybrid)
+    assert any(i["source"] == "gemini" and "클라우드 즉답" in (i.get("reply") or "") for i in feed["items"])
+
+
+def test_login_bound_room_locks_api_key_and_second_google_account(session_headers, monkeypatch):
+    monkeypatch.setenv("ROOM_API_KEYS", "wife:wife-secret-key")
+    monkeypatch.setenv("ALLOWED_EMAILS", "boss@example.com,wife@example.com")
+
+    # Boss sends in lee room
+    r1 = client.post(
+        "/api/chat/send",
+        headers=session_headers,
+        json={"message": "대표님 전용 메모", "participants": ["gemini"]},
+    )
+    assert r1.status_code == 200
+
+    # Wife sends using her own ROOM_API_KEYS key (even if she passes room="lee", server locks her to "wife")
+    wife_headers = {"X-API-Key": "wife-secret-key"}
+    r2 = client.post(
+        "/api/chat/send",
+        headers=wife_headers,
+        json={"message": "와이프 전용 메모", "participants": ["gemini"], "room": "lee"},
+    )
+    assert r2.status_code == 200
+
+    # Wife cannot read lee room even with ?room=lee
+    wife_feed = client.get("/api/chat/feed?room=lee", headers=wife_headers).json()
+    assert wife_feed["room"] == "wife"
+    wife_texts = [i.get("message", "") for i in wife_feed["items"]]
+    assert any("와이프 전용 메모" in t for t in wife_texts)
+    assert not any("대표님 전용 메모" in t for t in wife_texts)
+
+    # Wife Google session is also locked to her own room ("wife")
+    wife_google_headers = {"Authorization": f"Bearer {main.make_session_token('wife@example.com')}"}
+    wg_feed = client.get("/api/chat/feed?room=lee", headers=wife_google_headers).json()
+    assert wg_feed["room"] == "wife"
+    assert not any("대표님 전용 메모" in (i.get("message") or "") for i in wg_feed["items"])

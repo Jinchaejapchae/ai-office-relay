@@ -72,6 +72,18 @@ MENTION_PATTERNS = {
 
 ALL_MENTION_PATTERN = re.compile(r"@(전체|모두|all)\b", re.IGNORECASE)
 CORE_ALL_AGENTS = ("muse", "gemini", "claude", "antigravity")
+DEFAULT_ROOM = "lee"
+
+
+def normalize_room(room: Optional[str]) -> str:
+    cleaned = re.sub(r"[^a-z0-9_-]", "", (room or "").strip().lower())[:32]
+    return cleaned or DEFAULT_ROOM
+
+
+def item_room(obj: Optional[dict]) -> str:
+    if not isinstance(obj, dict):
+        return DEFAULT_ROOM
+    return normalize_room(obj.get("room"))
 
 
 def find_mentions(text: str) -> list[str]:
@@ -88,14 +100,17 @@ def _normalize_reply_text(text: str) -> str:
     return cleaned
 
 
-def is_repeated_reply(source: str, reply_text: str, exclude_id: str) -> bool:
-    """Return True if `source` already gave the same substantive reply recently (even to another question)."""
+def is_repeated_reply(source: str, reply_text: str, exclude_id: str, room: Optional[str] = None) -> bool:
+    """Return True if `source` already gave the same substantive reply recently in the same room."""
     norm = _normalize_reply_text(reply_text)
     if len(norm) < 6:
         return False
+    target_room = normalize_room(room) if room is not None else None
     recent = store.state["items"][-60:]
     for prev in recent:
         if prev.get("id") == exclude_id:
+            continue
+        if target_room is not None and item_room(prev) != target_room:
             continue
         if prev.get("source") != source or prev.get("status") != "done" or prev.get("passed"):
             continue
@@ -106,7 +121,7 @@ def is_repeated_reply(source: str, reply_text: str, exclude_id: str) -> bool:
     return False
 
 
-def append_repeat_confirmation(source: str, meeting: Optional[dict]) -> dict:
+def append_repeat_confirmation(source: str, meeting: Optional[dict], room: Optional[str] = None) -> dict:
     """Record a visible confirmation card asking the user when an agent repeats the same answer 2+ times."""
     name = NAMES.get(source, source)
     notice = new_item(
@@ -114,6 +129,7 @@ def append_repeat_confirmation(source: str, meeting: Optional[dict]) -> dict:
         kind="conclusion",
         status="done",
         acked=False,
+        room=normalize_room(room) if room else item_room(meeting),
         meeting_id=meeting["meeting_id"] if meeting else None,
         topic=meeting["topic"] if meeting else None,
         participants=meeting["participants"] if meeting else [source],
@@ -225,6 +241,7 @@ class FileStore:
         tmp.write_text(json.dumps(self.state, ensure_ascii=False), encoding="utf-8")
         tmp.replace(self.path)
         event_hub.notify("state")
+        cloud_responder.trigger()
 
 
 class PostgresStore:
@@ -272,6 +289,7 @@ class PostgresStore:
                 (self._Jsonb(self.state),),
             )
         event_hub.notify("state")
+        cloud_responder.trigger()
 
 
 class EventHub:
@@ -315,6 +333,126 @@ class EventHub:
 
 
 event_hub = EventHub()
+
+CLOUD_SENSITIVE_RE = re.compile(
+    r"(메일|이메일|전송|결제|송금|이체|구매|삭제|지워|게시|포스팅|예약|비밀번호|패스워드|토큰|api\s*키|계좌|주민번호)",
+    re.IGNORECASE,
+)
+CLOUD_PERSONAS = {
+    "gemini": "제미나이(Gemini). 맡은 일은 자료 찾기와 요약, 긴 문서와 영상 살펴보기, 다른 비서의 답 검토",
+    "antigravity": "안티그래비티(Antigravity). 맡은 일은 빠른 조율, 구현 아이디어 정리, 기술 검토",
+}
+
+
+class CloudResponder:
+    """24/7 in-process cloud responder for agents configured in CLOUD_AGENTS when GEMINI_API_KEY is set."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._in_flight: set[str] = set()
+
+    def enabled_agents(self) -> list[str]:
+        if not env("GEMINI_API_KEY"):
+            return []
+        raw = env("CLOUD_AGENTS", "gemini,antigravity")
+        return [a.strip() for a in raw.split(",") if a.strip() in CLOUD_PERSONAS]
+
+    def trigger(self) -> None:
+        agents = self.enabled_agents()
+        if not agents:
+            return
+        threading.Thread(target=self._dispatch, args=(agents,), daemon=True).start()
+
+    def _dispatch(self, agents: list[str]) -> None:
+        to_run: list[tuple[str, dict]] = []
+        with store.lock:
+            for item in store.state["items"]:
+                if item.get("status") != "pending":
+                    continue
+                src = item.get("source")
+                if src not in agents:
+                    continue
+                item_id = item.get("id") or ""
+                with self._lock:
+                    if item_id in self._in_flight:
+                        continue
+                    self._in_flight.add(item_id)
+                to_run.append((src, dict(item)))
+        for src, item in to_run:
+            t = threading.Thread(target=self._handle_one, args=(src, item), daemon=True)
+            t.start()
+
+    def _call_gemini(self, source: str, item: dict, ctx_lines: list[str]) -> Optional[str]:
+        api_key = env("GEMINI_API_KEY")
+        if not api_key:
+            return None
+        model = env("CLOUD_GEMINI_MODEL", "gemini-2.5-flash-lite")
+        system = (
+            f"너는 AI 비서실에 참여 중인 비서 '{CLOUD_PERSONAS[source]}'이다.\n"
+            "규칙: 1) 한국어로 짧고 다정하게(2~4문장) 답하고 근거를 짧게 적어라. "
+            "2) 메일·결제·삭제·게시·예약·민감 정보 요청은 절대 자동 실행하지 말고 사용자 확인을 요청해라. "
+            "3) 코드블록으로 전체를 감싸지 말고 채팅방에 바로 올릴 자연스러운 문장으로 답해라."
+        )
+        parts = []
+        if ctx_lines:
+            parts.append("최근 대화:\n" + "\n".join(ctx_lines[-6:]))
+        if item.get("topic"):
+            parts.append(f"회의 주제: {item['topic']}")
+        parts.append("답할 내용:\n" + str(item.get("message") or ""))
+        user_prompt = "\n\n".join(parts)
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        try:
+            with httpx.Client(timeout=30.0) as hc:
+                resp = hc.post(
+                    url,
+                    headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                    json={
+                        "systemInstruction": {"parts": [{"text": system}]},
+                        "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                    },
+                )
+            if resp.status_code != 200:
+                return None
+            data = resp.json()
+            cands = data.get("candidates") or [{}]
+            p_list = (cands[0].get("content") or {}).get("parts") or []
+            text = "".join(str(x.get("text") or "") for x in p_list if not x.get("thought")).strip()
+            return text[:1500] if text else None
+        except Exception:
+            return None
+
+    def _handle_one(self, source: str, item: dict) -> None:
+        item_id = item["id"]
+        try:
+            msg = str(item.get("message") or "")
+            mentioned = find_mentions(msg)
+            if mentioned and source not in mentioned and source not in (item.get("mentioned") or []):
+                chat_reply(ReplyIn(id=item_id, **{"pass": True}))
+                return
+            if CLOUD_SENSITIVE_RE.search(msg):
+                chat_reply(ReplyIn(
+                    id=item_id,
+                    reply="메일·결제·삭제·게시·예약이나 민감 정보가 포함된 요청은 바로 실행하지 않아요. 진행해도 괜찮을지 한 번만 확인해 주세요! (근거: 비서실 안전 규칙)",
+                ))
+                return
+            if item.get("meeting_id") and item.get("mode") == "free":
+                try:
+                    chat_claim(ClaimIn(meeting_id=item["meeting_id"], source=source))
+                except Exception:
+                    pass
+            ctx = recent_context(agenda_id=item.get("agenda_id"), room=item_room(item))
+            ctx_lines = [f"- {c.get('name', '?')}: {str(c.get('text') or '')[:180]}" for c in ctx]
+            reply_text = self._call_gemini(source, item, ctx_lines)
+            if reply_text:
+                chat_reply(ReplyIn(id=item_id, reply=reply_text))
+        except Exception:
+            pass
+        finally:
+            with self._lock:
+                self._in_flight.discard(item_id)
+
+
+cloud_responder = CloudResponder()
 
 
 def make_store():
@@ -587,6 +725,50 @@ def require_session(authorization: str = Header(default="")) -> str:
     return payload["email"]
 
 
+def room_api_keys() -> dict[str, str]:
+    """Parse ROOM_API_KEYS='wife:secret1,guest:secret2' -> {'wife': 'secret1', ...}."""
+    out: dict[str, str] = {}
+    for entry in env("ROOM_API_KEYS").split(","):
+        if ":" not in entry:
+            continue
+        room_raw, key = entry.split(":", 1)
+        room = normalize_room(room_raw)
+        key = key.strip()
+        if room and key:
+            out[room] = key
+    return out
+
+
+def room_by_email_map() -> dict[str, str]:
+    """Parse ROOM_BY_EMAIL='wife@gmail.com:wife' -> {'wife@gmail.com': 'wife'}."""
+    out: dict[str, str] = {}
+    for entry in env("ROOM_BY_EMAIL").split(","):
+        if ":" not in entry:
+            continue
+        em, room_raw = entry.split(":", 1)
+        em = em.strip().lower()
+        if em:
+            out[em] = normalize_room(room_raw)
+    return out
+
+
+def room_for_identity(identity: str, requested_room: Optional[str] = None) -> str:
+    """Resolve the effective room for a logged-in user/key. Non-primary accounts are strictly locked to their own room."""
+    if identity.startswith("room:"):
+        return normalize_room(identity.removeprefix("room:"))
+    if identity != "agent":
+        em = identity.strip().lower()
+        mapping = room_by_email_map()
+        if em in mapping:
+            return mapping[em]
+        allowed = [e.strip().lower() for e in env("ALLOWED_EMAILS").split(",") if e.strip()]
+        if allowed and em != allowed[0]:
+            return normalize_room(em.split("@", 1)[0])
+    if requested_room is not None:
+        return normalize_room(requested_room)
+    return DEFAULT_ROOM
+
+
 def require_session_or_api_key(
     authorization: str = Header(default=""),
     x_api_key: str = Header(default=""),
@@ -594,6 +776,10 @@ def require_session_or_api_key(
     expected = env("RELAY_SHARED_KEY")
     if expected and x_api_key and hmac.compare_digest(x_api_key, expected):
         return "agent"
+    if x_api_key:
+        for room, key in room_api_keys().items():
+            if hmac.compare_digest(x_api_key, key):
+                return f"room:{room}"
     return require_session(authorization)
 
 
@@ -631,6 +817,10 @@ class SendIn(BaseModel):
     reply_to: Optional[str] = None
     # 회의 시작 시 선택한 안건 id
     agenda_id: Optional[str] = None
+    # 방 분리 ID (기본 "lee", 예: "wife")
+    room: str = Field(default=DEFAULT_ROOM, max_length=32)
+    # 발신자 표시 이름 (비우면 기본 "대표님")
+    sender_name: Optional[str] = Field(default=None, max_length=40)
 
     @model_validator(mode="after")
     def _message_or_attachment(self):
@@ -754,8 +944,11 @@ def new_item(**kwargs) -> dict:
         "reply_quote": None,
         "agenda_id": None,
         "attachments": [],
+        "room": DEFAULT_ROOM,
+        "sender_name": None,
     }
     item.update(kwargs)
+    item["room"] = normalize_room(item.get("room"))
     return item
 
 
@@ -804,8 +997,9 @@ def quote_context(quote: Optional[dict]) -> str:
 
 def is_visible(item: dict) -> bool:
     """화면 비우기 이후 표시 여부. 원본 삭제가 아니라 표시 기준선이다."""
-    return item.get("display_seq", item.get("seq", 0)) >= store.state.get(
-        "cleared_before_seq", 0)
+    global_floor = store.state.get("cleared_before_seq", 0)
+    room_floor = (store.state.get("cleared_by_room") or {}).get(item_room(item), 0)
+    return item.get("display_seq", item.get("seq", 0)) >= max(global_floor, room_floor)
 
 
 def visible_items() -> list[dict]:
@@ -867,6 +1061,7 @@ def queue_turn(meeting: dict, turn_index: int, message: str) -> dict:
         participants=participants,
         target=meeting.get("target"),
         agenda_id=meeting.get("agenda_id"),
+        room=item_room(meeting),
     )
     store.state["items"].append(item)
     return item
@@ -908,6 +1103,7 @@ def queue_free(meeting: dict, message: str, mentioned: list[str]) -> list[dict]:
             participants=meeting["participants"],
             target=meeting.get("target"),
             agenda_id=meeting.get("agenda_id"),
+            room=item_room(meeting),
         )
         store.state["items"].append(item)
         created.append(item)
@@ -947,6 +1143,7 @@ def queue_mentioned(meeting: Optional[dict], mentioned: list[str],
             participants=meeting["participants"] if meeting else [agent],
             target=meeting.get("target") if meeting else None,
             agenda_id=meeting.get("agenda_id") if meeting else None,
+            room=item_room(meeting),
         )
         store.state["items"].append(item)
         created.append(item)
@@ -1080,6 +1277,8 @@ def chat_send(body: SendIn, email: str = Depends(require_session_or_api_key)):
                     reply_to=reply_to, reply_quote=reply_quote,
                     agenda_id=meeting.get("agenda_id"),
                     attachments=attached,
+                    room=item_room(meeting),
+                    sender_name=(body.sender_name or "").strip() or None,
                 )
             )
             meeting["ended"] = False
@@ -1146,6 +1345,7 @@ def chat_send(body: SendIn, email: str = Depends(require_session_or_api_key)):
             "conclusion_id": None,
             "agenda_id": agenda["id"] if agenda else None,
             "agenda_title": agenda["title"] if agenda else None,
+            "room": room_for_identity(email, body.room if "room" in body.model_fields_set else None),
             "seq": store.state["next_seq"],
         }
         set_agenda_status(agenda, "active", meeting_id)
@@ -1160,6 +1360,8 @@ def chat_send(body: SendIn, email: str = Depends(require_session_or_api_key)):
                 reply_to=reply_to, reply_quote=reply_quote,
                 agenda_id=agenda["id"] if agenda else None,
                 attachments=attached,
+                room=meeting["room"],
+                sender_name=(body.sender_name or "").strip() or None,
             )
         )
         if body.mode == "free":
@@ -1246,19 +1448,22 @@ async def chat_events(request: Request, email: str = Depends(require_session_or_
 CONTEXT_LIMIT = 20
 
 
-def recent_context(limit: int = CONTEXT_LIMIT, agenda_id=None) -> list[dict]:
+def recent_context(limit: int = CONTEXT_LIMIT, agenda_id=None, room: Optional[str] = None) -> list[dict]:
     """최근 대화 맥락. 비서가 직전 발언들을 보고 답할 수 있게 pending에 동봉.
 
     대표님 지시와 비서 발언(요약 카드 포함)만 담고, 패스·답변 대기는 제외한다.
     """
+    target_room = normalize_room(room) if room is not None else None
     messages = []
     for i in visible_items():
+        if target_room is not None and item_room(i) != target_room:
+            continue
         if agenda_id is not None and i.get("agenda_id") != agenda_id:
             continue
         if i["source"] == "web":
             messages.append({
                 "id": i["id"], "reply_to": i.get("reply_to"),
-                "source": "web", "name": NAMES["web"],
+                "source": "web", "name": i.get("sender_name") or NAMES["web"],
                 "at": i["created_at"], "text": i["message"],
                 "attachments": i.get("attachments", []),
             })
@@ -1296,7 +1501,8 @@ def chat_pending(source: Literal["muse", "pickle", "rok", "click", "butjjang", "
     # 지목받은 항목 우선
     items.sort(key=lambda i: 0 if source in i.get("mentioned", []) else 1)
     return {"items": items, "context": recent_context(
-        agenda_id=items[0].get("agenda_id") if items else None)}
+        agenda_id=items[0].get("agenda_id") if items else None,
+        room=item_room(items[0]) if items else None)}
 
 
 @app.post("/api/chat/claim", dependencies=[Depends(rate_limit), Depends(require_api_key)])
@@ -1395,10 +1601,10 @@ def _free_reply(body: ReplyIn, item: dict, meeting: dict) -> dict:
                      if a in meeting["participants"] and a != source]
     meeting["mentioned"] = new_mentioned
 
-    repeated = is_repeated_reply(source, body.reply or "", item["id"])
+    repeated = is_repeated_reply(source, body.reply or "", item["id"], room=item_room(item))
     if repeated:
         end_meeting(meeting)
-        append_repeat_confirmation(source, meeting)
+        append_repeat_confirmation(source, meeting, room=item_room(item))
     elif body.consensus:
         end_meeting(meeting, consensus=True)
     elif meeting["speech_count"] >= meeting["meeting_turns"]:
@@ -1444,12 +1650,12 @@ def chat_reply(body: ReplyIn):
         item["replied_at"] = now_iso()
         touch_display(item)
 
-        repeated = is_repeated_reply(item["source"], body.reply or "", item["id"])
+        repeated = is_repeated_reply(item["source"], body.reply or "", item["id"], room=item_room(item))
         next_item = None
         if repeated:
             if meeting and not meeting["ended"]:
                 end_meeting(meeting)
-            append_repeat_confirmation(item["source"], meeting)
+            append_repeat_confirmation(item["source"], meeting, room=item_room(item))
         elif meeting and not meeting["ended"]:
             turn_index = item["turn_index"] or 1
             if body.consensus:
@@ -1559,14 +1765,20 @@ def chat_end(body: EndIn, email: str = Depends(require_session_or_api_key)):
     return {"ok": True, "meeting_ended": True}
 
 
-def feed_payload(agent: bool = False) -> dict:
+def feed_payload(agent: bool = False, room: Optional[str] = None) -> dict:
     _ensure_state(store.state)
+    target_room = normalize_room(room) if room is not None else None
     # 안건 대화는 화면 비우기와 무관하게 보존·복원된다(안건별 분리 표시).
     # 일반 대화(agenda_id 없음)만 비우기 기준선을 따른다.
     shown_items = store.state["items"] if agent else [
         i for i in store.state["items"]
         if is_visible(i) or i.get("agenda_id")]
-    meetings = store.state["meetings"]
+    if target_room is not None:
+        shown_items = [i for i in shown_items if item_room(i) == target_room]
+    meetings = (
+        {k: v for k, v in store.state["meetings"].items() if item_room(v) == target_room}
+        if target_room is not None else store.state["meetings"]
+    )
     active = [
         {
             "meeting_id": m["meeting_id"],
@@ -1625,12 +1837,14 @@ def feed_payload(agent: bool = False) -> dict:
             "cleared_at": store.state.get("cleared_at"),
             "cleared_before_seq": store.state.get("cleared_before_seq", 0),
             "hidden_count": len(store.state["items"]) - len(visible_items()),
-            "total_items": len(store.state["items"])}
+            "total_items": len(store.state["items"]),
+            "room": target_room or DEFAULT_ROOM}
 
 
 @app.get("/api/chat/feed", dependencies=[Depends(rate_limit)])
-def chat_feed(email: str = Depends(require_session_or_api_key)):
-    return feed_payload()
+def chat_feed(room: Optional[str] = None, email: str = Depends(require_session_or_api_key)):
+    effective = room_for_identity(email, room)
+    return feed_payload(room=effective)
 
 
 @app.get("/api/chat/agent-feed",
@@ -1920,17 +2134,20 @@ def chat_agenda_delete(body: AgendaDeleteIn,
 # ---------------------------------------------------------------- 비우기·요약
 
 @app.post("/api/chat/clear", dependencies=[Depends(rate_limit)])
-def chat_clear(email: str = Depends(require_session_or_api_key)):
+def chat_clear(room: Optional[str] = None, email: str = Depends(require_session_or_api_key)):
     """화면 비우기: 원본은 서버 DB에 보존하고 표시만 숨긴다.
 
-    비운 시점 이후 메시지만 피드에 표시되며, 새로고침해도 유지된다.
-    원본 전체는 에이전트 피드(agent-feed)로 계속 읽을 수 있다.
-    진행 중 회의와 안건은 그대로 이어진다.
+    로그인 계정(또는 room 지정)의 방만 비운다.
     """
     with store.lock:
         _ensure_state(store.state)
-        hidden = len(visible_items())
-        store.state["cleared_before_seq"] = store.state["next_seq"]
+        r = room_for_identity(email, room)
+        if room is not None or r != DEFAULT_ROOM:
+            hidden = sum(1 for i in visible_items() if item_room(i) == r)
+            store.state.setdefault("cleared_by_room", {})[r] = store.state["next_seq"]
+        else:
+            hidden = len(visible_items())
+            store.state["cleared_before_seq"] = store.state["next_seq"]
         store.state["cleared_at"] = now_iso()
         store.save()
     return {"ok": True, "hidden_items": hidden,
