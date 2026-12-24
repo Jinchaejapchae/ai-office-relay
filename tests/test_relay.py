@@ -1066,3 +1066,19 @@ def test_antigravity_is_accepted_source():
     assert main.MENTION_PATTERNS["antigravity"].search("@안티그래비티 도와줘")
     assert main.MENTION_PATTERNS["antigravity"].search("@안티 확인해줘")
     assert main.MENTION_PATTERNS["antigravity"].search("@antigravity check")
+
+
+def test_native_app_can_use_api_key_for_feed_send_clear():
+    assert client.get("/api/chat/feed").status_code == 401
+    assert client.post("/api/chat/send", json={"message": "no-auth"}).status_code == 401
+    r_feed = client.get("/api/chat/feed", headers=API)
+    assert r_feed.status_code == 200
+    r_send = client.post(
+        "/api/chat/send",
+        headers=API,
+        json={"message": "네이티브 스위프트 테스트", "participants": ["muse", "antigravity"], "mode": "free"},
+    )
+    assert r_send.status_code == 200
+    assert r_send.json().get("meeting_id") or r_send.json().get("id")
+    r_clear = client.post("/api/chat/clear", headers=API)
+    assert r_clear.status_code == 200
