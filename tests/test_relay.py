@@ -1259,3 +1259,57 @@ def test_login_bound_room_locks_api_key_and_second_google_account(session_header
     wg_feed = client.get("/api/chat/feed?room=lee", headers=wife_google_headers).json()
     assert wg_feed["room"] == "wife"
     assert not any("대표님 전용 메모" in (i.get("message") or "") for i in wg_feed["items"])
+
+
+def test_wife_muse_and_lee_muse_are_strictly_isolated_by_key(session_headers, monkeypatch):
+    monkeypatch.setenv("ROOM_API_KEYS", "wife:wife-secret-key")
+    wife_api = {"X-API-Key": "wife-secret-key"}
+
+    # Send one message in lee room and one in wife room (both include muse & claude)
+    client.post(
+        "/api/chat/send",
+        headers=session_headers,
+        json={"message": "lee 방 뮤즈 지시", "participants": ["muse", "claude"]},
+    )
+    client.post(
+        "/api/chat/send",
+        headers=wife_api,
+        json={"message": "와이프 방 뮤즈 지시", "participants": ["muse", "claude"]},
+    )
+
+    # Lee's Muse (RELAY_SHARED_KEY) sees ONLY lee room
+    lee_sig = client.get("/api/chat/signal?source=muse", headers=API).json()
+    assert lee_sig == {"has_pending": True, "count": 1}
+    lee_pend = client.get("/api/chat/pending?source=muse", headers=API).json()
+    assert len(lee_pend["items"]) == 1
+    assert lee_pend["items"][0]["room"] == "lee"
+    lee_item_id = lee_pend["items"][0]["id"]
+
+    # Wife's Muse (wife-secret-key) sees ONLY wife room
+    wife_sig = client.get("/api/chat/signal?source=muse", headers=wife_api).json()
+    assert wife_sig == {"has_pending": True, "count": 1}
+    wife_pend = client.get("/api/chat/pending?source=muse", headers=wife_api).json()
+    assert len(wife_pend["items"]) == 1
+    assert wife_pend["items"][0]["room"] == "wife"
+    wife_item_id = wife_pend["items"][0]["id"]
+
+    # Wife's Muse CANNOT reply to lee's item (403)
+    forbidden = client.post(
+        "/api/chat/reply",
+        headers=wife_api,
+        json={"id": lee_item_id, "reply": "다른 방 침입"},
+    )
+    assert forbidden.status_code == 403
+
+    # Wife's Muse CAN claim & reply to wife's item (200)
+    assert client.post("/api/chat/claim", headers=wife_api, json={"item_id": wife_item_id, "source": "muse"}).status_code == 200
+    ok = client.post(
+        "/api/chat/reply",
+        headers=wife_api,
+        json={"id": wife_item_id, "reply": "와이프 뮤즈 답장 완료"},
+    )
+    assert ok.status_code == 200
+
+    # Shared MacBook Claude poller (RELAY_SHARED_KEY) sees BOTH rooms' claude items
+    claude_sig = client.get("/api/chat/signal?source=claude", headers=API).json()
+    assert claude_sig == {"has_pending": True, "count": 2}
