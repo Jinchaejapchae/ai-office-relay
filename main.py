@@ -696,6 +696,27 @@ def require_api_key(x_api_key: str = Header(default="")) -> None:
         raise HTTPException(status_code=401, detail="API 키 인증 실패")
 
 
+def require_agent_key(x_api_key: str = Header(default="")) -> Optional[str]:
+    """Accept RELAY_SHARED_KEY (returns None = shared) or ROOM_API_KEYS (returns locked room)."""
+    expected = env("RELAY_SHARED_KEY")
+    if expected and x_api_key and hmac.compare_digest(x_api_key, expected):
+        return None
+    if x_api_key:
+        for room, key in room_api_keys().items():
+            if hmac.compare_digest(x_api_key, key):
+                return room
+    raise HTTPException(status_code=401, detail="API 키 인증 실패")
+
+
+def agent_visible_room(locked_room: Optional[str], source: str) -> Optional[str]:
+    """Room scope for agent signal/pending. Wife's key is locked to wife; lee's Muse is locked to lee when ROOM_API_KEYS is set."""
+    if isinstance(locked_room, str):
+        return locked_room
+    if source == "muse" and room_api_keys():
+        return DEFAULT_ROOM
+    return None
+
+
 def make_session_token(email: str) -> str:
     payload = {"email": email, "exp": int(time.time()) + SESSION_TTL_SECONDS}
     body = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
@@ -1404,12 +1425,17 @@ def chat_send(body: SendIn, email: str = Depends(require_session_or_api_key)):
             "agenda_id": agenda["id"] if agenda else None}
 
 
-@app.get("/api/chat/signal", dependencies=[Depends(rate_limit), Depends(require_api_key)])
-def chat_signal(source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori", "antigravity"]):
+@app.get("/api/chat/signal", dependencies=[Depends(rate_limit)])
+def chat_signal(
+    source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori", "antigravity"],
+    locked_room: Optional[str] = Depends(require_agent_key),
+):
+    target_room = agent_visible_room(locked_room, source)
     count = sum(
         1
         for i in store.state["items"]
         if i["source"] == source and i["status"] == "pending"
+        and (target_room is None or item_room(i) == target_room)
     )
     return {"has_pending": count > 0, "count": count}
 
@@ -1491,23 +1517,29 @@ def recent_context(limit: int = CONTEXT_LIMIT, agenda_id=None, room: Optional[st
     return messages[-limit:]
 
 
-@app.get("/api/chat/pending", dependencies=[Depends(rate_limit), Depends(require_api_key)])
-def chat_pending(source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori", "antigravity"]):
+@app.get("/api/chat/pending", dependencies=[Depends(rate_limit)])
+def chat_pending(
+    source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori", "antigravity"],
+    locked_room: Optional[str] = Depends(require_agent_key),
+):
+    target_room = agent_visible_room(locked_room, source)
     items = [
         i
         for i in store.state["items"]
         if i["source"] == source and i["status"] == "pending"
+        and (target_room is None or item_room(i) == target_room)
     ]
     # 지목받은 항목 우선
     items.sort(key=lambda i: 0 if source in i.get("mentioned", []) else 1)
     return {"items": items, "context": recent_context(
         agenda_id=items[0].get("agenda_id") if items else None,
-        room=item_room(items[0]) if items else None)}
+        room=item_room(items[0]) if items else target_room)}
 
 
-@app.post("/api/chat/claim", dependencies=[Depends(rate_limit), Depends(require_api_key)])
-def chat_claim(body: ClaimIn):
+@app.post("/api/chat/claim", dependencies=[Depends(rate_limit)])
+def chat_claim(body: ClaimIn, locked_room: Optional[str] = Depends(require_agent_key)):
     """발언권 신청(손들기). 먼저 신청한 순서대로 큐 형성."""
+    room_guard = locked_room if isinstance(locked_room, str) else None
     with store.lock:
         meeting = None
         if body.meeting_id:
@@ -1519,6 +1551,8 @@ def chat_claim(body: ClaimIn):
                 meeting = store.state["meetings"].get(item["meeting_id"] or "")
         if meeting is None:
             raise HTTPException(status_code=404, detail="회의를 찾을 수 없음")
+        if room_guard is not None and item_room(meeting) != room_guard:
+            raise HTTPException(status_code=403, detail="다른 방의 회의입니다")
         if meeting.get("mode") != "free":
             raise HTTPException(status_code=422, detail="순서제 회의에서는 손들기가 없습니다")
         if meeting["ended"]:
@@ -1626,12 +1660,15 @@ def _free_reply(body: ReplyIn, item: dict, meeting: dict) -> dict:
             "meeting_ended": meeting["ended"]}
 
 
-@app.post("/api/chat/reply", dependencies=[Depends(rate_limit), Depends(require_api_key)])
-def chat_reply(body: ReplyIn):
+@app.post("/api/chat/reply", dependencies=[Depends(rate_limit)])
+def chat_reply(body: ReplyIn, locked_room: Optional[str] = Depends(require_agent_key)):
+    room_guard = locked_room if isinstance(locked_room, str) else None
     with store.lock:
         item = next((i for i in store.state["items"] if i["id"] == body.id), None)
         if item is None:
             raise HTTPException(status_code=404, detail="항목을 찾을 수 없음")
+        if room_guard is not None and item_room(item) != room_guard:
+            raise HTTPException(status_code=403, detail="다른 방의 항목입니다")
         if item["status"] == "done":
             return {"ok": True, "duplicate": True, "next_turn_id": None}
 
@@ -1847,11 +1884,11 @@ def chat_feed(room: Optional[str] = None, email: str = Depends(require_session_o
     return feed_payload(room=effective)
 
 
-@app.get("/api/chat/agent-feed",
-         dependencies=[Depends(rate_limit), Depends(require_api_key)])
-def chat_agent_feed():
+@app.get("/api/chat/agent-feed", dependencies=[Depends(rate_limit)])
+def chat_agent_feed(locked_room: Optional[str] = Depends(require_agent_key)):
     """에이전트용 피드. 화면에서 숨긴 원본까지 포함한다(아카이브용)."""
-    return feed_payload(agent=True)
+    room_guard = locked_room if isinstance(locked_room, str) else None
+    return feed_payload(agent=True, room=room_guard)
 
 
 AGENT_MESSAGE_LIMIT_PER_MIN = 5
@@ -1875,9 +1912,8 @@ def check_agent_message_rate(source: str) -> None:
         bucket.append(now)
 
 
-@app.post("/api/chat/agent-message",
-          dependencies=[Depends(rate_limit), Depends(require_api_key)])
-def chat_agent_message(body: AgentMessageIn):
+@app.post("/api/chat/agent-message", dependencies=[Depends(rate_limit)])
+def chat_agent_message(body: AgentMessageIn, locked_room: Optional[str] = Depends(require_agent_key)):
     """비서 주도 발언. pending이 없어도 먼저 말을 걸 수 있다.
 
     대표님이 방에서 "대화에 참여해"라고 초대하셨을 때 참여 인사를 남기는 용도.
@@ -1891,9 +1927,11 @@ def chat_agent_message(body: AgentMessageIn):
     with store.lock:
         reply_to, reply_quote = resolve_reply(body.reply_to)
         attached = resolve_attachments(body.attachments)
+        room_guard = agent_visible_room(locked_room if isinstance(locked_room, str) else None, body.source)
         active = [
             m for m in store.state["meetings"].values()
             if not m["ended"] and body.source in m["participants"]
+            and (room_guard is None or item_room(m) == room_guard)
         ]
         meeting = max(active, key=lambda m: m.get("last_activity", 0),
                       default=None)
@@ -1902,6 +1940,7 @@ def chat_agent_message(body: AgentMessageIn):
             mentioned = [a for a in mentioned if a in meeting["participants"]]
         item = new_item(
             message="", source=body.source, status="done",
+            room=item_room(meeting) if meeting else (room_guard or DEFAULT_ROOM),
             reply=body.message, replied_at=now_iso(), mentioned=mentioned,
             mode=meeting.get("mode", "free") if meeting else "free",
             meeting_id=meeting["meeting_id"] if meeting else None,
