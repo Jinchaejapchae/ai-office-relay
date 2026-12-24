@@ -43,8 +43,8 @@ AGENTS = ("muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claud
 NAMES = {"web": "대표님", "muse": "졸리", "pickle": "피클", "rok": "록비서",
          "click": "클릭", "butjjang": "붓짱", "bird": "버드", "gemini": "제미나이",
          "claude": "클로드", "gpt": "챗지피티", "nabdori": "납돌이", "antigravity": "안티그래비티"}
-MAX_TURNS = 30
-DEFAULT_TURNS = {"free": 12, "round": 8}
+MAX_TURNS = 999
+DEFAULT_TURNS = {"free": 999, "round": 999}
 MAX_ITEMS = 1000
 SESSION_TTL_SECONDS = 24 * 60 * 60
 KST = timezone(timedelta(hours=9))
