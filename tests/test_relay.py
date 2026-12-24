@@ -163,7 +163,7 @@ def test_extend_revives_finished_meeting(session_headers):
 
 
 def test_extend_over_max_rejected(session_headers):
-    result = send(session_headers, participants=["muse"], meeting_turns=28)
+    result = send(session_headers, participants=["muse"], meeting_turns=main.MAX_TURNS - 2)
     resp = client.post(
         "/api/chat/extend",
         json={"meeting_id": result["meeting_id"], "add_turns": 4},
@@ -182,7 +182,7 @@ def test_duplicate_reply_does_not_create_next_turn(session_headers):
 
 
 def test_meeting_turns_out_of_range_422(session_headers):
-    for bad in (0, 31):
+    for bad in (0, main.MAX_TURNS + 1):
         resp = client.post(
             "/api/chat/send",
             json={"message": "x", "meeting_turns": bad},
