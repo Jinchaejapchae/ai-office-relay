@@ -943,7 +943,7 @@ async def auth_google(body: GoogleAuthIn):
 
 
 @app.post("/api/chat/send", dependencies=[Depends(rate_limit)])
-def chat_send(body: SendIn, email: str = Depends(require_session)):
+def chat_send(body: SendIn, email: str = Depends(require_session_or_api_key)):
     with store.lock:
         _ensure_state(store.state)
         reply_to, reply_quote = resolve_reply(body.reply_to)
@@ -1346,7 +1346,7 @@ def chat_reply(body: ReplyIn):
 
 
 @app.post("/api/chat/extend", dependencies=[Depends(rate_limit)])
-def chat_extend(body: ExtendIn, email: str = Depends(require_session)):
+def chat_extend(body: ExtendIn, email: str = Depends(require_session_or_api_key)):
     with store.lock:
         meeting = store.state["meetings"].get(body.meeting_id)
         if meeting is None:
@@ -1404,7 +1404,7 @@ def chat_extend(body: ExtendIn, email: str = Depends(require_session)):
 
 
 @app.post("/api/chat/end", dependencies=[Depends(rate_limit)])
-def chat_end(body: EndIn, email: str = Depends(require_session)):
+def chat_end(body: EndIn, email: str = Depends(require_session_or_api_key)):
     """대표님 종료 버튼."""
     with store.lock:
         meeting = store.state["meetings"].get(body.meeting_id)
@@ -1485,7 +1485,7 @@ def feed_payload(agent: bool = False) -> dict:
 
 
 @app.get("/api/chat/feed", dependencies=[Depends(rate_limit)])
-def chat_feed(email: str = Depends(require_session)):
+def chat_feed(email: str = Depends(require_session_or_api_key)):
     return feed_payload()
 
 
@@ -1626,7 +1626,7 @@ def chat_conclusion(body: ConclusionIn):
 
 
 @app.post("/api/chat/ack", dependencies=[Depends(rate_limit)])
-def chat_ack(body: AckIn, email: str = Depends(require_session)):
+def chat_ack(body: AckIn, email: str = Depends(require_session_or_api_key)):
     ids = set(body.ids)
     with store.lock:
         for i in store.state["items"]:
@@ -1776,7 +1776,7 @@ def chat_agenda_delete(body: AgendaDeleteIn,
 # ---------------------------------------------------------------- 비우기·요약
 
 @app.post("/api/chat/clear", dependencies=[Depends(rate_limit)])
-def chat_clear(email: str = Depends(require_session)):
+def chat_clear(email: str = Depends(require_session_or_api_key)):
     """화면 비우기: 원본은 서버 DB에 보존하고 표시만 숨긴다.
 
     비운 시점 이후 메시지만 피드에 표시되며, 새로고침해도 유지된다.
@@ -1834,7 +1834,7 @@ def build_transcript(items: list[dict]) -> str:
 
 
 @app.post("/api/chat/summarize", dependencies=[Depends(rate_limit)])
-def chat_summarize(email: str = Depends(require_session)):
+def chat_summarize(email: str = Depends(require_session_or_api_key)):
     """요약 요청: 대화 전문을 담아 졸리에게 pending으로 전달.
 
     졸리가 reply로 요약을 보내면 피드에 kind=summary 카드로 표시된다.
