@@ -1696,10 +1696,52 @@ def _free_reply(body: ReplyIn, item: dict, meeting: dict) -> dict:
         if source in mentioned:
             mentioned.remove(source)
         meeting["mentioned"] = list(mentioned)
+        delegated: list[str] = []
+        if source == "muse":
+            # Lead (Muse) can delegate to specific agents via @mention (or @전체)
+            delegated = [a for a in find_mentions(body.reply) if a != "muse"]
+            if delegated:
+                for a in delegated:
+                    if a not in meeting["participants"]:
+                        meeting["participants"].append(a)
+                meeting["mentioned"] = list(dict.fromkeys(list(mentioned) + delegated))
+                meeting["delegated_by"] = "muse"
+                meeting["delegated_targets"] = list(delegated)
+                queue_mentioned(
+                    meeting,
+                    delegated,
+                    f"뮤즈(비서실장) 지시: {body.reply}"
+                    + attachment_context(item.get("attachments", [])),
+                )
+            else:
+                meeting["delegated_by"] = None
+                meeting["delegated_targets"] = []
+        elif meeting.get("delegated_by") == "muse":
+            # When all workers delegated by Muse finish reporting, wake Muse ONCE to summarize
+            targets = list(meeting.get("delegated_targets") or [])
+            still_pending = any(
+                i["meeting_id"] == meeting["meeting_id"]
+                and i["status"] == "pending"
+                and i["source"] in targets
+                for i in store.state["items"]
+            )
+            if not still_pending:
+                meeting["delegated_by"] = None
+                meeting["delegated_targets"] = []
+                if "muse" not in meeting["participants"]:
+                    meeting["participants"].append("muse")
+                meeting["mentioned"] = list(dict.fromkeys(list(meeting["mentioned"]) + ["muse"]))
+                queue_mentioned(
+                    meeting,
+                    ["muse"],
+                    f"담당 비서({NAMES.get(source, source)}) 보고 완료: {body.reply}\n"
+                    "위 보고를 정리해 대표님께 간결하게 보고하거나, 결정이 필요한 사항을 물어봐 주세요.",
+                )
         return {"ok": True, "passed": False, "duplicate": False,
                 "repeated_reply": False, "ask_user": False,
                 "speech_count": meeting["speech_count"],
-                "claim_queue": list(queue), "mentioned": list(mentioned),
+                "claim_queue": list(queue), "mentioned": list(meeting["mentioned"]),
+                "delegated": delegated,
                 "meeting_ended": meeting["ended"]}
     # 발언 속 지목은 다음 발언 우선권으로
     new_mentioned = [a for a in find_mentions(body.reply)
