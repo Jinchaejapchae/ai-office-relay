@@ -1313,3 +1313,69 @@ def test_wife_muse_and_lee_muse_are_strictly_isolated_by_key(session_headers, mo
     # Shared MacBook Claude poller (RELAY_SHARED_KEY) sees BOTH rooms' claude items
     claude_sig = client.get("/api/chat/signal?source=claude", headers=API).json()
     assert claude_sig == {"has_pending": True, "count": 2}
+
+
+def test_mention_only_mode_blocks_unmentioned_and_stops_auto_chaining(session_headers):
+    # 1. Message without @ -> routed ONLY to muse (Chief of Staff), nobody else reacts
+    r0 = client.post(
+        "/api/chat/send",
+        headers=session_headers,
+        json={
+            "message": "오늘 일정 정리해줘",
+            "participants": ["muse", "gemini", "claude", "antigravity"],
+            "mode": "free",
+            "mention_only": True,
+        },
+    )
+    assert r0.status_code == 200
+    assert r0.json()["delivered_to"] == ["muse"]
+    assert len(pending("muse")) == 1
+    for agent in ("gemini", "claude", "antigravity"):
+        assert pending(agent) == []
+    # Muse replies -> zero auto-chaining to other agents
+    m_id = pending("muse")[0]["id"]
+    m_rep = client.post("/api/chat/reply", headers=API, json={"id": m_id, "reply": "일정 정리해 드릴게요!"})
+    assert m_rep.status_code == 200
+    for agent in ("muse", "gemini", "claude", "antigravity"):
+        assert pending(agent) == []
+
+    mid = r0.json()["meeting_id"]
+
+    # 2. Message calling @클로드 only -> ONLY claude gets pending
+    r1 = client.post(
+        "/api/chat/send",
+        headers=session_headers,
+        json={
+            "message": "@클로드 이것만 답해줘",
+            "meeting_id": mid,
+            "mention_only": True,
+        },
+    )
+    assert r1.status_code == 200
+    assert len(pending("claude")) == 1
+    assert pending("gemini") == []
+    assert pending("antigravity") == []
+
+    # After claude replies, NO other agent is auto-queued
+    c_id = pending("claude")[0]["id"]
+    rep = client.post("/api/chat/reply", headers=API, json={"id": c_id, "reply": "네, 확인했습니다!"})
+    assert rep.status_code == 200
+    assert rep.json()["meeting_ended"] is False
+    for agent in ("muse", "gemini", "claude", "antigravity"):
+        assert pending(agent) == []
+
+    # 3. Message calling @전체 -> all 4 core agents get pending and can reply in any order
+    r2 = client.post(
+        "/api/chat/send",
+        headers=session_headers,
+        json={"message": "@전체 인사해줘", "meeting_id": mid, "mention_only": True},
+    )
+    assert r2.status_code == 200
+    for agent in ("muse", "gemini", "claude", "antigravity"):
+        p_items = pending(agent)
+        assert len(p_items) == 1
+        ok = client.post("/api/chat/reply", headers=API, json={"id": p_items[0]["id"], "reply": f"{agent} 안녕하세요!"})
+        assert ok.status_code == 200
+    # After all 4 reply, still zero auto-chaining
+    for agent in ("muse", "gemini", "claude", "antigravity"):
+        assert pending(agent) == []

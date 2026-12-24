@@ -866,6 +866,8 @@ class SendIn(BaseModel):
     room: str = Field(default=DEFAULT_ROOM, max_length=32)
     # 발신자 표시 이름 (비우면 기본 "대표님")
     sender_name: Optional[str] = Field(default=None, max_length=40)
+    # True면 @전체 또는 @에이전트로 직접 호출한 비서만 1회 응답하고 자동 연쇄 진행 안 함
+    mention_only: bool = False
 
     @model_validator(mode="after")
     def _message_or_attachment(self):
@@ -1340,7 +1342,21 @@ def chat_send(body: SendIn, email: str = Depends(require_session_or_api_key)):
             meeting["passes"] = []
             meeting["mentioned"] = mentioned
             meeting["last_activity"] = time.time()
-            if meeting.get("mode") == "free":
+            if body.mention_only:
+                meeting["mention_only"] = True
+            if meeting.get("mention_only"):
+                called = list(dict.fromkeys(mentioned)) if mentioned else ["muse"]
+                for a in called:
+                    if a not in meeting["participants"]:
+                        meeting["participants"].append(a)
+                meeting["mentioned"] = list(called)
+                queue_mentioned(
+                    meeting,
+                    called,
+                    f"대표님: {message}" + quote_context(reply_quote)
+                    + attachment_context(attached),
+                )
+            elif meeting.get("mode") == "free":
                 queue_free(meeting, free_prompt(
                     meeting, f"대표님: {message}" + quote_context(reply_quote)
                     + attachment_context(attached)),
@@ -1398,6 +1414,7 @@ def chat_send(body: SendIn, email: str = Depends(require_session_or_api_key)):
             "agenda_id": agenda["id"] if agenda else None,
             "agenda_title": agenda["title"] if agenda else None,
             "room": room_for_identity(email, body.room if "room" in body.model_fields_set else None),
+            "mention_only": bool(body.mention_only),
             "seq": store.state["next_seq"],
         }
         set_agenda_status(agenda, "active", meeting_id)
@@ -1421,13 +1438,27 @@ def chat_send(body: SendIn, email: str = Depends(require_session_or_api_key)):
             if invitees:
                 agenda_line += "\n[초대] " + " ".join(
                     f"@{NAMES[a]}" for a in invitees) + " 님, 이 안건 회의에 초대됐습니다. 바로 합류해 주세요."
-            created = queue_free(
-                meeting,
-                free_prompt(meeting, f"대표님 지시: {message}"
-                            + agenda_line + quote_context(reply_quote)
-                            + attachment_context(attached)),
-                mentioned,
-            )
+            if body.mention_only:
+                explicit = [body.target] if body.target else list(dict.fromkeys(find_mentions(body.message)))
+                called = explicit if explicit else ["muse"]
+                for a in called:
+                    if a not in meeting["participants"]:
+                        meeting["participants"].append(a)
+                meeting["mentioned"] = list(called)
+                created = queue_mentioned(
+                    meeting,
+                    called,
+                    f"대표님 지시: {message}" + agenda_line
+                    + quote_context(reply_quote) + attachment_context(attached),
+                )
+            else:
+                created = queue_free(
+                    meeting,
+                    free_prompt(meeting, f"대표님 지시: {message}"
+                                + agenda_line + quote_context(reply_quote)
+                                + attachment_context(attached)),
+                    mentioned,
+                )
             store.save()
             return {"meeting_id": meeting_id, "mode": "free",
                     "delivered_to": [i["source"] for i in created],
@@ -1661,6 +1692,15 @@ def _free_reply(body: ReplyIn, item: dict, meeting: dict) -> dict:
     meeting["last_speaker"] = source
     meeting["passes"] = []
     meeting["last_activity"] = time.time()
+    if meeting.get("mention_only"):
+        if source in mentioned:
+            mentioned.remove(source)
+        meeting["mentioned"] = list(mentioned)
+        return {"ok": True, "passed": False, "duplicate": False,
+                "repeated_reply": False, "ask_user": False,
+                "speech_count": meeting["speech_count"],
+                "claim_queue": list(queue), "mentioned": list(mentioned),
+                "meeting_ended": meeting["ended"]}
     # 발언 속 지목은 다음 발언 우선권으로
     new_mentioned = [a for a in find_mentions(body.reply)
                      if a in meeting["participants"] and a != source]
