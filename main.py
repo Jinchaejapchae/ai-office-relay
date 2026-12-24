@@ -350,6 +350,8 @@ class CloudResponder:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._in_flight: set[str] = set()
+        self.last_error: Optional[str] = None
+        self.last_model: Optional[str] = None
 
     def enabled_agents(self) -> list[str]:
         if not env("GEMINI_API_KEY"):
@@ -382,11 +384,19 @@ class CloudResponder:
             t = threading.Thread(target=self._handle_one, args=(src, item), daemon=True)
             t.start()
 
+    def _model_candidates(self) -> list[str]:
+        custom = env("CLOUD_GEMINI_MODEL")
+        base = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"]
+        if custom and custom not in base:
+            return [custom, *base]
+        if custom:
+            return [custom, *[m for m in base if m != custom]]
+        return base
+
     def _call_gemini(self, source: str, item: dict, ctx_lines: list[str]) -> Optional[str]:
         api_key = env("GEMINI_API_KEY")
         if not api_key:
             return None
-        model = env("CLOUD_GEMINI_MODEL", "gemini-2.5-flash-lite")
         system = (
             f"너는 AI 비서실에 참여 중인 비서 '{CLOUD_PERSONAS[source]}'이다.\n"
             "규칙: 1) 한국어로 짧고 다정하게(2~4문장) 답하고 근거를 짧게 적어라. "
@@ -400,26 +410,35 @@ class CloudResponder:
             parts.append(f"회의 주제: {item['topic']}")
         parts.append("답할 내용:\n" + str(item.get("message") or ""))
         user_prompt = "\n\n".join(parts)
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        try:
-            with httpx.Client(timeout=30.0) as hc:
-                resp = hc.post(
-                    url,
-                    headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-                    json={
-                        "systemInstruction": {"parts": [{"text": system}]},
-                        "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-                    },
-                )
-            if resp.status_code != 200:
-                return None
-            data = resp.json()
-            cands = data.get("candidates") or [{}]
-            p_list = (cands[0].get("content") or {}).get("parts") or []
-            text = "".join(str(x.get("text") or "") for x in p_list if not x.get("thought")).strip()
-            return text[:1500] if text else None
-        except Exception:
-            return None
+        for model in self._model_candidates():
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            try:
+                with httpx.Client(timeout=30.0) as hc:
+                    resp = hc.post(
+                        url,
+                        headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                        json={
+                            "systemInstruction": {"parts": [{"text": system}]},
+                            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                        },
+                    )
+                if resp.status_code != 200:
+                    err = f"{source}/{model}: HTTP {resp.status_code}"
+                    self.last_error = err
+                    print(f"[cloud-responder] {err}: {resp.text[:180]}", flush=True)
+                    continue
+                data = resp.json()
+                cands = data.get("candidates") or [{}]
+                p_list = (cands[0].get("content") or {}).get("parts") or []
+                text = "".join(str(x.get("text") or "") for x in p_list if not x.get("thought")).strip()
+                if text:
+                    self.last_model = model
+                    self.last_error = None
+                    return text[:1500]
+            except Exception as exc:
+                self.last_error = f"{source}/{model}: {type(exc).__name__}"
+                print(f"[cloud-responder] {self.last_error}: {exc}", flush=True)
+        return None
 
     def _handle_one(self, source: str, item: dict) -> None:
         item_id = item["id"]
@@ -427,26 +446,31 @@ class CloudResponder:
             msg = str(item.get("message") or "")
             mentioned = find_mentions(msg)
             if mentioned and source not in mentioned and source not in (item.get("mentioned") or []):
-                chat_reply(ReplyIn(id=item_id, **{"pass": True}))
+                chat_reply(ReplyIn(id=item_id, **{"pass": True}), locked_room=None)
                 return
             if CLOUD_SENSITIVE_RE.search(msg):
                 chat_reply(ReplyIn(
                     id=item_id,
                     reply="메일·결제·삭제·게시·예약이나 민감 정보가 포함된 요청은 바로 실행하지 않아요. 진행해도 괜찮을지 한 번만 확인해 주세요! (근거: 비서실 안전 규칙)",
-                ))
+                ), locked_room=None)
                 return
             if item.get("meeting_id") and item.get("mode") == "free":
                 try:
-                    chat_claim(ClaimIn(meeting_id=item["meeting_id"], source=source))
-                except Exception:
-                    pass
+                    claim = chat_claim(ClaimIn(meeting_id=item["meeting_id"], source=source), locked_room=None)
+                    if claim.get("position", 1) > 1 and source not in (item.get("mentioned") or []):
+                        # Wait cleanly until position 1 finishes and triggers next dispatch.
+                        return
+                except Exception as exc:
+                    self.last_error = f"{source}/claim: {exc}"
+                    return
             ctx = recent_context(agenda_id=item.get("agenda_id"), room=item_room(item))
             ctx_lines = [f"- {c.get('name', '?')}: {str(c.get('text') or '')[:180]}" for c in ctx]
             reply_text = self._call_gemini(source, item, ctx_lines)
             if reply_text:
-                chat_reply(ReplyIn(id=item_id, reply=reply_text))
-        except Exception:
-            pass
+                chat_reply(ReplyIn(id=item_id, reply=reply_text), locked_room=None)
+        except Exception as exc:
+            self.last_error = f"{source}/handle: {type(exc).__name__}: {str(exc)[:120]}"
+            print(f"[cloud-responder] {self.last_error}", flush=True)
         finally:
             with self._lock:
                 self._in_flight.discard(item_id)
@@ -1204,7 +1228,14 @@ APP_VERSION = "2026.12.16-mention-call"
 
 @app.get("/healthz")
 def healthz():
-    return {"ok": True, "storage": store.backend, "version": APP_VERSION}
+    return {
+        "ok": True,
+        "storage": store.backend,
+        "version": APP_VERSION,
+        "cloud_agents": cloud_responder.enabled_agents(),
+        "cloud_model": cloud_responder.last_model,
+        "cloud_last_error": cloud_responder.last_error,
+    }
 
 
 # ---------------------------------------------------------------- 공개 카운터
