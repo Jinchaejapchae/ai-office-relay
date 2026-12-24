@@ -69,8 +69,63 @@ MENTION_PATTERNS = {
 }
 
 
+ALL_MENTION_PATTERN = re.compile(r"@(전체|모두|all)\b", re.IGNORECASE)
+CORE_ALL_AGENTS = ("muse", "gemini", "claude", "antigravity")
+
+
 def find_mentions(text: str) -> list[str]:
-    return [a for a in AGENTS if MENTION_PATTERNS[a].search(text or "")]
+    found = [a for a in AGENTS if MENTION_PATTERNS[a].search(text or "")]
+    if ALL_MENTION_PATTERN.search(text or ""):
+        for a in CORE_ALL_AGENTS:
+            if a not in found:
+                found.append(a)
+    return found
+
+
+def _normalize_reply_text(text: str) -> str:
+    cleaned = re.sub(r"[\W_]+", "", (text or "").lower())
+    return cleaned
+
+
+def is_repeated_reply(source: str, reply_text: str, exclude_id: str) -> bool:
+    """Return True if `source` already gave the same substantive reply recently (even to another question)."""
+    norm = _normalize_reply_text(reply_text)
+    if len(norm) < 6:
+        return False
+    recent = store.state["items"][-60:]
+    for prev in recent:
+        if prev.get("id") == exclude_id:
+            continue
+        if prev.get("source") != source or prev.get("status") != "done" or prev.get("passed"):
+            continue
+        if prev.get("kind") not in (None, "chat"):
+            continue
+        if _normalize_reply_text(prev.get("reply") or "") == norm:
+            return True
+    return False
+
+
+def append_repeat_confirmation(source: str, meeting: Optional[dict]) -> dict:
+    """Record a visible confirmation card asking the user when an agent repeats the same answer 2+ times."""
+    name = NAMES.get(source, source)
+    notice = new_item(
+        source=source,
+        kind="conclusion",
+        status="done",
+        acked=False,
+        meeting_id=meeting["meeting_id"] if meeting else None,
+        topic=meeting["topic"] if meeting else None,
+        participants=meeting["participants"] if meeting else [source],
+        agenda_id=meeting.get("agenda_id") if meeting else None,
+        conclusion={
+            "decided": [],
+            "held": [f"{name}가 같은 답변을 2번 이상 반복해 자동 진행을 잠시 멈췄습니다."],
+            "owners": [name],
+            "approval_needed": f"{name}의 같은 답변이 반복됐어요. 계속 진행할지, 방향을 바꿀지 대표님이 알려주세요.",
+        },
+    )
+    store.state["items"].append(notice)
+    return notice
 
 
 def env(name: str, default: str = "") -> str:
@@ -1263,7 +1318,11 @@ def _free_reply(body: ReplyIn, item: dict, meeting: dict) -> dict:
                      if a in meeting["participants"] and a != source]
     meeting["mentioned"] = new_mentioned
 
-    if body.consensus:
+    repeated = is_repeated_reply(source, body.reply or "", item["id"])
+    if repeated:
+        end_meeting(meeting)
+        append_repeat_confirmation(source, meeting)
+    elif body.consensus:
         end_meeting(meeting, consensus=True)
     elif meeting["speech_count"] >= meeting["meeting_turns"]:
         end_meeting(meeting)
@@ -1278,6 +1337,7 @@ def _free_reply(body: ReplyIn, item: dict, meeting: dict) -> dict:
         queue_free(meeting, free_prompt(meeting, context), new_mentioned)
         meeting["participants"] = saved
     return {"ok": True, "passed": False, "duplicate": False,
+            "repeated_reply": repeated, "ask_user": repeated,
             "speech_count": meeting["speech_count"],
             "claim_queue": list(queue), "mentioned": new_mentioned,
             "meeting_ended": meeting["ended"]}
@@ -1307,8 +1367,13 @@ def chat_reply(body: ReplyIn):
         item["replied_at"] = now_iso()
         touch_display(item)
 
+        repeated = is_repeated_reply(item["source"], body.reply or "", item["id"])
         next_item = None
-        if meeting and not meeting["ended"]:
+        if repeated:
+            if meeting and not meeting["ended"]:
+                end_meeting(meeting)
+            append_repeat_confirmation(item["source"], meeting)
+        elif meeting and not meeting["ended"]:
             turn_index = item["turn_index"] or 1
             if body.consensus:
                 meeting["ended"] = True
@@ -1339,6 +1404,8 @@ def chat_reply(body: ReplyIn):
     return {
         "ok": True,
         "duplicate": False,
+        "repeated_reply": repeated,
+        "ask_user": repeated,
         "next_turn_id": next_item["id"] if next_item else None,
         "next_assignee": next_item["source"] if next_item else None,
         "meeting_ended": bool(meeting and meeting["ended"]),

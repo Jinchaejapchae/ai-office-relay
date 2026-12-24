@@ -1082,3 +1082,48 @@ def test_native_app_can_use_api_key_for_feed_send_clear():
     assert r_send.json().get("meeting_id") or r_send.json().get("id")
     r_clear = client.post("/api/chat/clear", headers=API)
     assert r_clear.status_code == 200
+
+
+def test_all_mention_expands_to_core_four_agents():
+    found = main.find_mentions("@전체 오늘 일정 정리해줘")
+    for a in ("muse", "gemini", "claude", "antigravity"):
+        assert a in found
+
+
+def test_repeated_reply_across_questions_pauses_and_asks_user(session_headers):
+    # Question 1
+    client.post(
+        "/api/chat/send",
+        headers=session_headers,
+        json={"message": "첫 번째 질문", "participants": ["antigravity"], "mode": "free", "meeting_turns": 6},
+    )
+    p1 = pending("antigravity")[0]
+    r1 = client.post(
+        "/api/chat/reply",
+        headers=API,
+        json={"id": p1["id"], "reply": "이 작업은 추가 확인이 필요합니다."},
+    )
+    assert r1.status_code == 200
+    assert r1.json().get("ask_user") is False
+
+    # Question 2 (different question, same answer -> 2nd time triggers ask_user & stops meeting)
+    client.post(
+        "/api/chat/send",
+        headers=session_headers,
+        json={"message": "두 번째 다른 질문", "participants": ["antigravity", "claude"], "mode": "free", "meeting_turns": 6},
+    )
+    p2 = pending("antigravity")[0]
+    client.post("/api/chat/claim", headers=API, json={"source": "antigravity"})
+    r2 = client.post(
+        "/api/chat/reply",
+        headers=API,
+        json={"id": p2["id"], "reply": "이 작업은 추가 확인이 필요합니다!"},
+    )
+    assert r2.status_code == 200
+    body = r2.json()
+    assert body.get("repeated_reply") is True
+    assert body.get("ask_user") is True
+    assert body.get("meeting_ended") is True
+    feed = client.get("/api/chat/feed", headers=session_headers).json()
+    concls = [i for i in feed["items"] if i.get("kind") == "conclusion"]
+    assert concls and "반복" in (concls[-1]["conclusion"]["approval_needed"] or "")
