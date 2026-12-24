@@ -18,6 +18,7 @@
 - 비밀값은 전부 환경변수. 코드·채팅에 평문 금지.
 """
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -35,7 +36,7 @@ from typing import Literal, Optional, Union
 import httpx
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, model_validator
 
 AGENTS = ("muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori", "antigravity")
@@ -223,6 +224,7 @@ class FileStore:
         tmp.parent.mkdir(parents=True, exist_ok=True)
         tmp.write_text(json.dumps(self.state, ensure_ascii=False), encoding="utf-8")
         tmp.replace(self.path)
+        event_hub.notify("state")
 
 
 class PostgresStore:
@@ -269,6 +271,50 @@ class PostgresStore:
                 "SET data = EXCLUDED.data, updated_at = now()",
                 (self._Jsonb(self.state),),
             )
+        event_hub.notify("state")
+
+
+class EventHub:
+    """Thread-safe in-memory SSE fan-out hub for sub-100ms push updates."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._subs: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = set()
+        self._seq = 0
+
+    def subscribe(self, loop: asyncio.AbstractEventLoop) -> asyncio.Queue:
+        q: asyncio.Queue = asyncio.Queue(maxsize=32)
+        with self._lock:
+            self._subs.add((loop, q))
+        return q
+
+    def unsubscribe(self, loop: asyncio.AbstractEventLoop, q: asyncio.Queue) -> None:
+        with self._lock:
+            self._subs.discard((loop, q))
+
+    def notify(self, kind: str = "state") -> None:
+        with self._lock:
+            self._seq += 1
+            payload = {"seq": self._seq, "kind": kind, "at": now_iso()}
+            subs = list(self._subs)
+        for loop, q in subs:
+            def _push(queue=q, msg=payload):
+                if queue.full():
+                    try:
+                        queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                try:
+                    queue.put_nowait(msg)
+                except asyncio.QueueFull:
+                    pass
+            try:
+                loop.call_soon_threadsafe(_push)
+            except RuntimeError:
+                pass
+
+
+event_hub = EventHub()
 
 
 def make_store():
@@ -487,7 +533,7 @@ _rate_lock = threading.Lock()
 
 
 def rate_limit(request: Request) -> None:
-    limit = int(env("RATE_LIMIT_PER_MIN", "120"))
+    limit = int(env("RATE_LIMIT_PER_MIN", "300"))
     key = f"{request.client.host if request.client else '?'}:{request.url.path}"
     now = time.time()
     with _rate_lock:
@@ -1164,6 +1210,37 @@ def chat_signal(source: Literal["muse", "pickle", "rok", "click", "butjjang", "b
         if i["source"] == source and i["status"] == "pending"
     )
     return {"has_pending": count > 0, "count": count}
+
+
+@app.get("/api/chat/events")
+async def chat_events(request: Request, email: str = Depends(require_session_or_api_key)):
+    """Server-Sent Events 실시간 푸시 스트림 (상태 변경 즉시 <100ms 통지)."""
+    loop = asyncio.get_running_loop()
+    q = event_hub.subscribe(loop)
+
+    async def stream():
+        try:
+            yield f"event: ready\ndata: {json.dumps({'ok': True, 'at': now_iso()})}\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    msg = await asyncio.wait_for(q.get(), timeout=20.0)
+                    yield f"event: update\ndata: {json.dumps(msg, ensure_ascii=False)}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": ping\n\n"
+        finally:
+            event_hub.unsubscribe(loop, q)
+
+    return StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 CONTEXT_LIMIT = 20

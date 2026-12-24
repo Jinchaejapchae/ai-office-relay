@@ -1127,3 +1127,36 @@ def test_repeated_reply_across_questions_pauses_and_asks_user(session_headers):
     feed = client.get("/api/chat/feed", headers=session_headers).json()
     concls = [i for i in feed["items"] if i.get("kind") == "conclusion"]
     assert concls and "반복" in (concls[-1]["conclusion"]["approval_needed"] or "")
+
+
+def test_sse_events_requires_auth():
+    r = client.get("/api/chat/events")
+    assert r.status_code == 401
+
+
+def test_sse_events_pushes_immediately_on_store_save():
+    import asyncio
+
+    class _DummyReq:
+        async def is_disconnected(self):
+            return False
+
+    async def _run():
+        resp = await main.chat_events(_DummyReq(), email="api-key")
+        assert resp.media_type == "text/event-stream"
+        assert resp.headers.get("X-Accel-Buffering") == "no"
+        gen = resp.body_iterator
+        first = await anext(gen)
+        assert "event: ready" in first
+
+        # Trigger store.save() from another thread, just like sync FastAPI handlers do
+        t = main.threading.Thread(target=main.store.save)
+        t.start()
+        t.join(timeout=2.0)
+
+        second = await asyncio.wait_for(anext(gen), timeout=1.0)
+        assert "event: update" in second
+        assert '"kind": "state"' in second
+        await gen.aclose()
+
+    asyncio.run(_run())
