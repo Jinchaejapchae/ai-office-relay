@@ -80,14 +80,23 @@ def test_session_crud_isolation_and_autotitle(tmp_path, monkeypatch):
     assert len([i for i in c.get(f"/api/chat/feed?session_id={sid}", headers=h).json()["items"] if i["source"] == "web"]) == 0
     assert len([i for i in c.get("/api/chat/feed?session_id=default", headers=h).json()["items"] if i["source"] == "web"]) == 1
 
-    # Cannot delete default session
+    # Delete default session while another session exists -> hides default and points to custom session
     r = c.post("/api/chat/sessions/delete", headers=h, json={"id": "default"})
-    assert r.status_code == 400
+    assert r.status_code == 200
+    body = r.json()
+    assert body["reset_only"] is False
+    assert body["next_session_id"] == sid
+    assert not any(s["id"] == "default" for s in body["sessions"])
 
-    # Delete custom session
+    # Delete the last remaining session -> restores clean empty default session
     r = c.post("/api/chat/sessions/delete", headers=h, json={"id": sid})
     assert r.status_code == 200
-    assert not any(s["id"] == sid for s in r.json()["sessions"])
+    body2 = r.json()
+    assert body2["reset_only"] is True
+    assert body2["next_session_id"] == "default"
+    assert len(body2["sessions"]) == 1
+    assert body2["sessions"][0]["id"] == "default"
+    assert body2["sessions"][0]["message_count"] == 0
 
 
 def test_session_room_isolation_between_lee_and_wife(tmp_path, monkeypatch):

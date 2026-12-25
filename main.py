@@ -1111,6 +1111,22 @@ def ensure_room_sessions(room: str) -> list[dict]:
 def visible_sessions(room: str) -> list[dict]:
     r = normalize_room(room)
     sessions = ensure_room_sessions(r)
+    # 모든 세션이 숨겨져 있으면 기본 회의실을 빈 상태로 복구
+    if not any(not sess.get("hidden") for sess in sessions):
+        ts = now_iso()
+        default_sess = next((sess for sess in sessions if sess.get("id") == DEFAULT_SESSION_ID), None)
+        if default_sess is not None:
+            default_sess["hidden"] = False
+            default_sess["title"] = DEFAULT_SESSION_TITLE
+            default_sess["updated_at"] = ts
+        else:
+            sessions.insert(0, {
+                "id": DEFAULT_SESSION_ID,
+                "title": DEFAULT_SESSION_TITLE,
+                "created_at": ts,
+                "updated_at": ts,
+                "hidden": False,
+            })
     counts: dict[str, int] = defaultdict(int)
     for i in visible_items():
         if item_room(i) == r and not i.get("passed"):
@@ -1127,7 +1143,6 @@ def visible_sessions(room: str) -> list[dict]:
             "updated_at": sess.get("updated_at") or sess.get("created_at") or now_iso(),
             "message_count": counts.get(sid, 0),
         })
-    out.sort(key=lambda x: (0 if x["id"] == DEFAULT_SESSION_ID else 1, "" if x["id"] == DEFAULT_SESSION_ID else x["updated_at"]), reverse=False)
     # Keep default first, others sorted by updated_at descending
     default_list = [x for x in out if x["id"] == DEFAULT_SESSION_ID]
     others = sorted([x for x in out if x["id"] != DEFAULT_SESSION_ID], key=lambda x: x["updated_at"], reverse=True)
@@ -1332,7 +1347,7 @@ def end_meeting(meeting: dict, consensus: bool = False) -> None:
             i["replied_at"] = now_iso()
 
 
-APP_VERSION = "2026.12.16-mention-call"
+APP_VERSION = "2026.12.16-mention-call-sessions"
 
 
 @app.get("/healthz")
@@ -2174,8 +2189,6 @@ def chat_rename_session(body: SessionRenameIn, email: str = Depends(require_sess
 def chat_delete_session(body: SessionDeleteIn, email: str = Depends(require_session_or_api_key)):
     effective = room_for_identity(email, body.room)
     sid = normalize_session_id(body.id)
-    if sid == DEFAULT_SESSION_ID:
-        raise HTTPException(status_code=400, detail="기본 회의실은 삭제할 수 없습니다")
     with store.lock:
         sessions = ensure_room_sessions(effective)
         target = next((s for s in sessions if s.get("id") == sid and not s.get("hidden")), None)
@@ -2184,9 +2197,18 @@ def chat_delete_session(body: SessionDeleteIn, email: str = Depends(require_sess
         target["hidden"] = True
         target["updated_at"] = now_iso()
         store.state.setdefault("cleared_by_session", {})[f"{effective}:{sid}"] = store.state["next_seq"]
-        store.save()
+        reset_only = not any(not s.get("hidden") for s in sessions)
         out = visible_sessions(effective)
-    return {"ok": True, "room": effective, "deleted_id": sid, "sessions": out}
+        store.save()
+    next_sid = out[0]["id"] if out else DEFAULT_SESSION_ID
+    return {
+        "ok": True,
+        "room": effective,
+        "deleted_id": sid,
+        "reset_only": reset_only,
+        "next_session_id": next_sid,
+        "sessions": out,
+    }
 
 
 @app.get("/api/chat/agent-feed", dependencies=[Depends(rate_limit)])
