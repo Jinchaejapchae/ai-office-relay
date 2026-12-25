@@ -112,3 +112,38 @@ def test_session_room_isolation_between_lee_and_wife(tmp_path, monkeypatch):
     wife_sessions = c.get("/api/chat/sessions", headers=h_wife).json()["sessions"]
     assert not any(s["id"] == wife_sid for s in lee_sessions)
     assert any(s["id"] == wife_sid and s["title"] == "와이프 비밀 세션" for s in wife_sessions)
+
+
+def test_muse_session_controls_via_api(tmp_path, monkeypatch):
+    c = _client(tmp_path, monkeypatch)
+    h = {"X-API-Key": "test-key"}
+
+    # Muse creates a named session
+    r = c.post("/api/chat/sessions", headers=h, json={"title": "뮤즈 프로젝트"})
+    assert r.status_code == 200
+    sid = r.json()["session"]["id"]
+
+    # Muse posts directly into that session via /api/chat/agent-message
+    r = c.post("/api/chat/agent-message", headers=h, json={
+        "source": "muse",
+        "message": "새 세션에서 정리 시작합니다.",
+        "session_id": sid,
+    })
+    assert r.status_code == 200
+
+    feed = c.get(f"/api/chat/feed?session_id={sid}", headers=h).json()
+    assert any(i.get("reply") == "새 세션에서 정리 시작합니다." for i in feed["items"])
+
+    # Pending includes room sessions list for Muse awareness
+    pend = c.get("/api/chat/pending?source=muse", headers=h).json()
+    assert any(s["id"] == sid and s["title"] == "뮤즈 프로젝트" for s in pend["sessions"])
+
+    # Rename & delete by exact title (handy for Muse natural-language commands)
+    r = c.post("/api/chat/sessions/rename", headers=h, json={"id": "뮤즈 프로젝트", "title": "뮤즈 최종"})
+    assert r.status_code == 200
+    assert any(s["id"] == sid and s["title"] == "뮤즈 최종" for s in r.json()["sessions"])
+
+    r = c.post("/api/chat/sessions/delete", headers=h, json={"id": "뮤즈 최종"})
+    assert r.status_code == 200
+    assert not any(s["id"] == sid for s in r.json()["sessions"])
+
