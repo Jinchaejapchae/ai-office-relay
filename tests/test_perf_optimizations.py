@@ -87,3 +87,21 @@ def test_gzip_compresses_large_feed_response(tmp_path, monkeypatch):
     assert r.status_code == 200
     assert r.headers.get("content-encoding") == "gzip"
     assert len(r.json()["items"]) >= 1
+
+
+def test_large_html_reply_accepted(tmp_path, monkeypatch):
+    c = _client(tmp_path, monkeypatch)
+    h = {"X-API-Key": "test-key"}
+    c.post("/api/chat/send", headers=h, json={
+        "message": "@클로드 FT-IR 검량선 HTML 만들어줘",
+        "participants": ["claude"],
+        "mention_only": True,
+    })
+    pend = c.get("/api/chat/pending?source=claude", headers=h).json()["items"]
+    item_id = pend[0]["id"]
+    big_html = "요약입니다.\n\n```html:결과물.html\n<!doctype html><html><body>" + ("<p>data</p>" * 2000) + "</body></html>\n```"
+    assert len(big_html) > 20000
+    r = c.post("/api/chat/reply", headers=h, json={"id": item_id, "reply": big_html})
+    assert r.status_code == 200
+    assert r.json()["ok"] is True
+

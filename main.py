@@ -922,7 +922,7 @@ class SendIn(BaseModel):
 
 class ReplyIn(BaseModel):
     id: str
-    reply: str = Field(default="", max_length=16000)
+    reply: str = Field(default="", max_length=48000)
     reply_to: Optional[str] = None
     attachments: list[str] = Field(default_factory=list,
                                    max_length=MAX_ATTACHMENTS_PER_MESSAGE)
@@ -971,7 +971,7 @@ class ConclusionIn(BaseModel):
 
 class AgentMessageIn(BaseModel):
     source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori", "antigravity"]
-    message: str = Field(default="", max_length=16000)
+    message: str = Field(default="", max_length=48000)
     reply_to: Optional[str] = None
     session_id: Optional[str] = Field(default=None, max_length=40)
     attachments: list[str] = Field(default_factory=list,
