@@ -947,6 +947,7 @@ class AgentMessageIn(BaseModel):
     source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori", "antigravity"]
     message: str = Field(default="", max_length=16000)
     reply_to: Optional[str] = None
+    session_id: Optional[str] = Field(default=None, max_length=40)
     attachments: list[str] = Field(default_factory=list,
                                    max_length=MAX_ATTACHMENTS_PER_MESSAGE)
 
@@ -1723,10 +1724,12 @@ def chat_pending(
     ]
     # 지목받은 항목 우선
     items.sort(key=lambda i: 0 if source in i.get("mentioned", []) else 1)
+    eff_room = item_room(items[0]) if items else (target_room or DEFAULT_ROOM)
     return {"items": items, "context": recent_context(
         agenda_id=items[0].get("agenda_id") if items else None,
-        room=item_room(items[0]) if items else target_room,
-        session_id=item_session_id(items[0]) if items else None)}
+        room=eff_room,
+        session_id=item_session_id(items[0]) if items else None),
+        "sessions": visible_sessions(eff_room)}
 
 
 @app.post("/api/chat/claim", dependencies=[Depends(rate_limit)])
@@ -2169,13 +2172,15 @@ def chat_create_session(body: SessionCreateIn, email: str = Depends(require_sess
 @app.post("/api/chat/sessions/rename", dependencies=[Depends(rate_limit)])
 def chat_rename_session(body: SessionRenameIn, email: str = Depends(require_session_or_api_key)):
     effective = room_for_identity(email, body.room)
-    sid = normalize_session_id(body.id)
+    raw_key = body.id.strip()
     title = body.title.strip()[:80]
     if not title:
         raise HTTPException(status_code=422, detail="세션 이름이 비어 있습니다")
     with store.lock:
         sessions = ensure_room_sessions(effective)
-        target = next((s for s in sessions if s.get("id") == sid and not s.get("hidden")), None)
+        target = next((s for s in sessions if s.get("id") == raw_key and not s.get("hidden")), None)
+        if target is None:
+            target = next((s for s in sessions if (s.get("title") or "").strip() == raw_key and not s.get("hidden")), None)
         if target is None:
             raise HTTPException(status_code=404, detail="세션을 찾을 수 없습니다")
         target["title"] = title
@@ -2188,15 +2193,19 @@ def chat_rename_session(body: SessionRenameIn, email: str = Depends(require_sess
 @app.post("/api/chat/sessions/delete", dependencies=[Depends(rate_limit)])
 def chat_delete_session(body: SessionDeleteIn, email: str = Depends(require_session_or_api_key)):
     effective = room_for_identity(email, body.room)
-    sid = normalize_session_id(body.id)
+    raw_key = body.id.strip()
     with store.lock:
         sessions = ensure_room_sessions(effective)
-        target = next((s for s in sessions if s.get("id") == sid and not s.get("hidden")), None)
+        target = next((s for s in sessions if s.get("id") == raw_key and not s.get("hidden")), None)
+        if target is None:
+            target = next((s for s in sessions if (s.get("title") or "").strip() == raw_key and not s.get("hidden")), None)
         if target is None:
             raise HTTPException(status_code=404, detail="세션을 찾을 수 없습니다")
+        actual_sid = normalize_session_id(target.get("id"))
         target["hidden"] = True
         target["updated_at"] = now_iso()
-        store.state.setdefault("cleared_by_session", {})[f"{effective}:{sid}"] = store.state["next_seq"]
+        store.state.setdefault("cleared_by_session", {})[f"{effective}:{actual_sid}"] = store.state["next_seq"]
+        sid = actual_sid
         reset_only = not any(not s.get("hidden") for s in sessions)
         out = visible_sessions(effective)
         store.save()
@@ -2265,9 +2274,17 @@ def chat_agent_message(body: AgentMessageIn, locked_room: Optional[str] = Depend
         mentioned = [a for a in find_mentions(body.message) if a != body.source]
         if meeting:
             mentioned = [a for a in mentioned if a in meeting["participants"]]
+        eff_room = item_room(meeting) if meeting else (room_guard or DEFAULT_ROOM)
+        eff_session = (
+            normalize_session_id(body.session_id)
+            if body.session_id
+            else (item_session_id(meeting) if meeting else DEFAULT_SESSION_ID)
+        )
+        touch_session(eff_room, eff_session)
         item = new_item(
             message="", source=body.source, status="done",
-            room=item_room(meeting) if meeting else (room_guard or DEFAULT_ROOM),
+            room=eff_room,
+            session_id=eff_session,
             reply=body.message, replied_at=now_iso(), mentioned=mentioned,
             mode=meeting.get("mode", "free") if meeting else "free",
             meeting_id=meeting["meeting_id"] if meeting else None,
