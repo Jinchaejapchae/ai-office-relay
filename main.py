@@ -73,6 +73,8 @@ MENTION_PATTERNS = {
 ALL_MENTION_PATTERN = re.compile(r"@(전체|모두|all)\b", re.IGNORECASE)
 CORE_ALL_AGENTS = ("muse", "gemini", "claude", "antigravity")
 DEFAULT_ROOM = "lee"
+DEFAULT_SESSION_ID = "default"
+DEFAULT_SESSION_TITLE = "기본 회의실"
 
 
 def normalize_room(room: Optional[str]) -> str:
@@ -84,6 +86,17 @@ def item_room(obj: Optional[dict]) -> str:
     if not isinstance(obj, dict):
         return DEFAULT_ROOM
     return normalize_room(obj.get("room"))
+
+
+def normalize_session_id(session_id: Optional[str]) -> str:
+    cleaned = re.sub(r"[^a-z0-9_-]", "", (session_id or "").strip().lower())[:40]
+    return cleaned or DEFAULT_SESSION_ID
+
+
+def item_session_id(obj: Optional[dict]) -> str:
+    if not isinstance(obj, dict):
+        return DEFAULT_SESSION_ID
+    return normalize_session_id(obj.get("session_id"))
 
 
 def find_mentions(text: str) -> list[str]:
@@ -175,6 +188,8 @@ def _ensure_state(state: dict) -> dict:
     state.setdefault("items", [])
     state.setdefault("meetings", {})
     state.setdefault("agendas", [])
+    state.setdefault("sessions_by_room", {})
+    state.setdefault("cleared_by_session", {})
     state.setdefault("cleared_before_seq", 0)
     state.setdefault("cleared_at", None)
     # 설치 가이드 PDF 다운로드 카운터(공개 집계). 기존 저장 데이터에는 없을 수 있다.
@@ -195,6 +210,7 @@ def _ensure_state(state: dict) -> dict:
         item.setdefault("reply_quote", None)
         item.setdefault("agenda_id", None)
         item.setdefault("attachments", [])
+        item.setdefault("session_id", DEFAULT_SESSION_ID)
         next_seq = max(next_seq, item["display_seq"] + 1, item["seq"] + 1)
     state["next_seq"] = next_seq
     for agenda in state["agendas"]:
@@ -864,6 +880,8 @@ class SendIn(BaseModel):
     agenda_id: Optional[str] = None
     # 방 분리 ID (기본 "lee", 예: "wife")
     room: str = Field(default=DEFAULT_ROOM, max_length=32)
+    # 대화 세션 ID (기본 "default")
+    session_id: Optional[str] = Field(default=None, max_length=40)
     # 발신자 표시 이름 (비우면 기본 "대표님")
     sender_name: Optional[str] = Field(default=None, max_length=40)
     # True면 @전체 또는 @에이전트로 직접 호출한 비서만 1회 응답하고 자동 연쇄 진행 안 함
@@ -948,6 +966,22 @@ class AgendaDeleteIn(BaseModel):
     id: str
 
 
+class SessionCreateIn(BaseModel):
+    title: str = Field(default="새 세션", max_length=80)
+    room: Optional[str] = Field(default=None, max_length=32)
+
+
+class SessionRenameIn(BaseModel):
+    id: str = Field(min_length=1, max_length=40)
+    title: str = Field(min_length=1, max_length=80)
+    room: Optional[str] = Field(default=None, max_length=32)
+
+
+class SessionDeleteIn(BaseModel):
+    id: str = Field(min_length=1, max_length=40)
+    room: Optional[str] = Field(default=None, max_length=32)
+
+
 # ---------------------------------------------------------------- 앱
 
 app = FastAPI(title="AI 비서실 릴레이")
@@ -992,10 +1026,12 @@ def new_item(**kwargs) -> dict:
         "agenda_id": None,
         "attachments": [],
         "room": DEFAULT_ROOM,
+        "session_id": DEFAULT_SESSION_ID,
         "sender_name": None,
     }
     item.update(kwargs)
     item["room"] = normalize_room(item.get("room"))
+    item["session_id"] = normalize_session_id(item.get("session_id"))
     return item
 
 
@@ -1045,8 +1081,76 @@ def quote_context(quote: Optional[dict]) -> str:
 def is_visible(item: dict) -> bool:
     """화면 비우기 이후 표시 여부. 원본 삭제가 아니라 표시 기준선이다."""
     global_floor = store.state.get("cleared_before_seq", 0)
-    room_floor = (store.state.get("cleared_by_room") or {}).get(item_room(item), 0)
-    return item.get("display_seq", item.get("seq", 0)) >= max(global_floor, room_floor)
+    room = item_room(item)
+    sid = item_session_id(item)
+    room_floor = (store.state.get("cleared_by_room") or {}).get(room, 0)
+    sess_floor = (store.state.get("cleared_by_session") or {}).get(f"{room}:{sid}", 0)
+    return item.get("display_seq", item.get("seq", 0)) >= max(global_floor, room_floor, sess_floor)
+
+
+def ensure_room_sessions(room: str) -> list[dict]:
+    _ensure_state(store.state)
+    r = normalize_room(room)
+    by_room = store.state.setdefault("sessions_by_room", {})
+    sessions = by_room.get(r)
+    if not isinstance(sessions, list):
+        sessions = []
+        by_room[r] = sessions
+    if not any(sess.get("id") == DEFAULT_SESSION_ID for sess in sessions):
+        ts = now_iso()
+        sessions.insert(0, {
+            "id": DEFAULT_SESSION_ID,
+            "title": DEFAULT_SESSION_TITLE,
+            "created_at": ts,
+            "updated_at": ts,
+            "hidden": False,
+        })
+    return sessions
+
+
+def visible_sessions(room: str) -> list[dict]:
+    r = normalize_room(room)
+    sessions = ensure_room_sessions(r)
+    counts: dict[str, int] = defaultdict(int)
+    for i in visible_items():
+        if item_room(i) == r and not i.get("passed"):
+            counts[item_session_id(i)] += 1
+    out = []
+    for sess in sessions:
+        if sess.get("hidden"):
+            continue
+        sid = normalize_session_id(sess.get("id"))
+        out.append({
+            "id": sid,
+            "title": sess.get("title") or (DEFAULT_SESSION_TITLE if sid == DEFAULT_SESSION_ID else "새 세션"),
+            "created_at": sess.get("created_at") or now_iso(),
+            "updated_at": sess.get("updated_at") or sess.get("created_at") or now_iso(),
+            "message_count": counts.get(sid, 0),
+        })
+    out.sort(key=lambda x: (0 if x["id"] == DEFAULT_SESSION_ID else 1, "" if x["id"] == DEFAULT_SESSION_ID else x["updated_at"]), reverse=False)
+    # Keep default first, others sorted by updated_at descending
+    default_list = [x for x in out if x["id"] == DEFAULT_SESSION_ID]
+    others = sorted([x for x in out if x["id"] != DEFAULT_SESSION_ID], key=lambda x: x["updated_at"], reverse=True)
+    return default_list + others
+
+
+def touch_session(room: str, session_id: str, first_message: Optional[str] = None) -> dict:
+    r = normalize_room(room)
+    sid = normalize_session_id(session_id)
+    sessions = ensure_room_sessions(r)
+    target = next((sess for sess in sessions if sess.get("id") == sid), None)
+    ts = now_iso()
+    if target is None:
+        title = DEFAULT_SESSION_TITLE if sid == DEFAULT_SESSION_ID else "새 세션"
+        target = {"id": sid, "title": title, "created_at": ts, "updated_at": ts, "hidden": False}
+        sessions.append(target)
+    target["hidden"] = False
+    target["updated_at"] = ts
+    if first_message and sid != DEFAULT_SESSION_ID and target.get("title") in ("새 세션", "새 대화", ""):
+        clean = " ".join(first_message.split())
+        if clean:
+            target["title"] = clean[:28] + ("…" if len(clean) > 28 else "")
+    return target
 
 
 def visible_items() -> list[dict]:
@@ -1109,6 +1213,7 @@ def queue_turn(meeting: dict, turn_index: int, message: str) -> dict:
         target=meeting.get("target"),
         agenda_id=meeting.get("agenda_id"),
         room=item_room(meeting),
+        session_id=item_session_id(meeting),
     )
     store.state["items"].append(item)
     return item
@@ -1151,6 +1256,7 @@ def queue_free(meeting: dict, message: str, mentioned: list[str]) -> list[dict]:
             target=meeting.get("target"),
             agenda_id=meeting.get("agenda_id"),
             room=item_room(meeting),
+            session_id=item_session_id(meeting),
         )
         store.state["items"].append(item)
         created.append(item)
@@ -1191,6 +1297,7 @@ def queue_mentioned(meeting: Optional[dict], mentioned: list[str],
             target=meeting.get("target") if meeting else None,
             agenda_id=meeting.get("agenda_id") if meeting else None,
             room=item_room(meeting),
+            session_id=item_session_id(meeting),
         )
         store.state["items"].append(item)
         created.append(item)
@@ -1332,9 +1439,11 @@ def chat_send(body: SendIn, email: str = Depends(require_session_or_api_key)):
                     agenda_id=meeting.get("agenda_id"),
                     attachments=attached,
                     room=item_room(meeting),
+                    session_id=item_session_id(meeting),
                     sender_name=(body.sender_name or "").strip() or None,
                 )
             )
+            touch_session(item_room(meeting), item_session_id(meeting))
             meeting["ended"] = False
             set_agenda_status(find_agenda(meeting.get("agenda_id")), "active",
                               meeting["meeting_id"])
@@ -1414,9 +1523,11 @@ def chat_send(body: SendIn, email: str = Depends(require_session_or_api_key)):
             "agenda_id": agenda["id"] if agenda else None,
             "agenda_title": agenda["title"] if agenda else None,
             "room": room_for_identity(email, body.room if "room" in body.model_fields_set else None),
+            "session_id": normalize_session_id(body.session_id),
             "mention_only": bool(body.mention_only),
             "seq": store.state["next_seq"],
         }
+        touch_session(meeting["room"], meeting["session_id"], first_message=message)
         set_agenda_status(agenda, "active", meeting_id)
         store.state["meetings"][meeting_id] = meeting
         store.state["items"].append(
@@ -1430,6 +1541,7 @@ def chat_send(body: SendIn, email: str = Depends(require_session_or_api_key)):
                 agenda_id=agenda["id"] if agenda else None,
                 attachments=attached,
                 room=meeting["room"],
+                session_id=meeting["session_id"],
                 sender_name=(body.sender_name or "").strip() or None,
             )
         )
@@ -1536,15 +1648,18 @@ async def chat_events(request: Request, email: str = Depends(require_session_or_
 CONTEXT_LIMIT = 20
 
 
-def recent_context(limit: int = CONTEXT_LIMIT, agenda_id=None, room: Optional[str] = None) -> list[dict]:
+def recent_context(limit: int = CONTEXT_LIMIT, agenda_id=None, room: Optional[str] = None, session_id: Optional[str] = None) -> list[dict]:
     """최근 대화 맥락. 비서가 직전 발언들을 보고 답할 수 있게 pending에 동봉.
 
     대표님 지시와 비서 발언(요약 카드 포함)만 담고, 패스·답변 대기는 제외한다.
     """
     target_room = normalize_room(room) if room is not None else None
+    target_session = normalize_session_id(session_id) if session_id is not None else None
     messages = []
     for i in visible_items():
         if target_room is not None and item_room(i) != target_room:
+            continue
+        if target_session is not None and item_session_id(i) != target_session:
             continue
         if agenda_id is not None and i.get("agenda_id") != agenda_id:
             continue
@@ -1595,7 +1710,8 @@ def chat_pending(
     items.sort(key=lambda i: 0 if source in i.get("mentioned", []) else 1)
     return {"items": items, "context": recent_context(
         agenda_id=items[0].get("agenda_id") if items else None,
-        room=item_room(items[0]) if items else target_room)}
+        room=item_room(items[0]) if items else target_room,
+        session_id=item_session_id(items[0]) if items else None)}
 
 
 @app.post("/api/chat/claim", dependencies=[Depends(rate_limit)])
@@ -1915,9 +2031,14 @@ def chat_end(body: EndIn, email: str = Depends(require_session_or_api_key)):
     return {"ok": True, "meeting_ended": True}
 
 
-def feed_payload(agent: bool = False, room: Optional[str] = None) -> dict:
+def feed_payload(agent: bool = False, room: Optional[str] = None, session_id: Optional[str] = None) -> dict:
     _ensure_state(store.state)
     target_room = normalize_room(room) if room is not None else None
+    target_session = (
+        normalize_session_id(session_id)
+        if session_id is not None and session_id.strip().lower() != "all"
+        else None
+    )
     # 안건 대화는 화면 비우기와 무관하게 보존·복원된다(안건별 분리 표시).
     # 일반 대화(agenda_id 없음)만 비우기 기준선을 따른다.
     shown_items = store.state["items"] if agent else [
@@ -1925,10 +2046,14 @@ def feed_payload(agent: bool = False, room: Optional[str] = None) -> dict:
         if is_visible(i) or i.get("agenda_id")]
     if target_room is not None:
         shown_items = [i for i in shown_items if item_room(i) == target_room]
+    if target_session is not None:
+        shown_items = [i for i in shown_items if item_session_id(i) == target_session]
     meetings = (
         {k: v for k, v in store.state["meetings"].items() if item_room(v) == target_room}
         if target_room is not None else store.state["meetings"]
     )
+    if target_session is not None:
+        meetings = {k: v for k, v in meetings.items() if item_session_id(v) == target_session}
     active = [
         {
             "meeting_id": m["meeting_id"],
@@ -1988,13 +2113,80 @@ def feed_payload(agent: bool = False, room: Optional[str] = None) -> dict:
             "cleared_before_seq": store.state.get("cleared_before_seq", 0),
             "hidden_count": len(store.state["items"]) - len(visible_items()),
             "total_items": len(store.state["items"]),
-            "room": target_room or DEFAULT_ROOM}
+            "room": target_room or DEFAULT_ROOM,
+            "session_id": target_session,
+            "sessions": visible_sessions(target_room or DEFAULT_ROOM)}
 
 
 @app.get("/api/chat/feed", dependencies=[Depends(rate_limit)])
-def chat_feed(room: Optional[str] = None, email: str = Depends(require_session_or_api_key)):
+def chat_feed(
+    room: Optional[str] = None,
+    session_id: Optional[str] = None,
+    email: str = Depends(require_session_or_api_key),
+):
     effective = room_for_identity(email, room)
-    return feed_payload(room=effective)
+    return feed_payload(room=effective, session_id=session_id)
+
+
+@app.get("/api/chat/sessions", dependencies=[Depends(rate_limit)])
+def chat_list_sessions(room: Optional[str] = None, email: str = Depends(require_session_or_api_key)):
+    effective = room_for_identity(email, room)
+    with store.lock:
+        sessions = visible_sessions(effective)
+    return {"room": effective, "sessions": sessions}
+
+
+@app.post("/api/chat/sessions", dependencies=[Depends(rate_limit)])
+def chat_create_session(body: SessionCreateIn, email: str = Depends(require_session_or_api_key)):
+    effective = room_for_identity(email, body.room)
+    title = (body.title or "").strip() or "새 세션"
+    sid = "s_" + uuid.uuid4().hex[:8]
+    with store.lock:
+        sessions = ensure_room_sessions(effective)
+        ts = now_iso()
+        sess = {"id": sid, "title": title[:80], "created_at": ts, "updated_at": ts, "hidden": False}
+        sessions.append(sess)
+        store.save()
+        out = visible_sessions(effective)
+    return {"ok": True, "room": effective, "session": sess, "sessions": out}
+
+
+@app.post("/api/chat/sessions/rename", dependencies=[Depends(rate_limit)])
+def chat_rename_session(body: SessionRenameIn, email: str = Depends(require_session_or_api_key)):
+    effective = room_for_identity(email, body.room)
+    sid = normalize_session_id(body.id)
+    title = body.title.strip()[:80]
+    if not title:
+        raise HTTPException(status_code=422, detail="세션 이름이 비어 있습니다")
+    with store.lock:
+        sessions = ensure_room_sessions(effective)
+        target = next((s for s in sessions if s.get("id") == sid and not s.get("hidden")), None)
+        if target is None:
+            raise HTTPException(status_code=404, detail="세션을 찾을 수 없습니다")
+        target["title"] = title
+        target["updated_at"] = now_iso()
+        store.save()
+        out = visible_sessions(effective)
+    return {"ok": True, "room": effective, "session": target, "sessions": out}
+
+
+@app.post("/api/chat/sessions/delete", dependencies=[Depends(rate_limit)])
+def chat_delete_session(body: SessionDeleteIn, email: str = Depends(require_session_or_api_key)):
+    effective = room_for_identity(email, body.room)
+    sid = normalize_session_id(body.id)
+    if sid == DEFAULT_SESSION_ID:
+        raise HTTPException(status_code=400, detail="기본 회의실은 삭제할 수 없습니다")
+    with store.lock:
+        sessions = ensure_room_sessions(effective)
+        target = next((s for s in sessions if s.get("id") == sid and not s.get("hidden")), None)
+        if target is None:
+            raise HTTPException(status_code=404, detail="세션을 찾을 수 없습니다")
+        target["hidden"] = True
+        target["updated_at"] = now_iso()
+        store.state.setdefault("cleared_by_session", {})[f"{effective}:{sid}"] = store.state["next_seq"]
+        store.save()
+        out = visible_sessions(effective)
+    return {"ok": True, "room": effective, "deleted_id": sid, "sessions": out}
 
 
 @app.get("/api/chat/agent-feed", dependencies=[Depends(rate_limit)])
@@ -2286,15 +2478,23 @@ def chat_agenda_delete(body: AgendaDeleteIn,
 # ---------------------------------------------------------------- 비우기·요약
 
 @app.post("/api/chat/clear", dependencies=[Depends(rate_limit)])
-def chat_clear(room: Optional[str] = None, email: str = Depends(require_session_or_api_key)):
+def chat_clear(
+    room: Optional[str] = None,
+    session_id: Optional[str] = None,
+    email: str = Depends(require_session_or_api_key),
+):
     """화면 비우기: 원본은 서버 DB에 보존하고 표시만 숨긴다.
 
-    로그인 계정(또는 room 지정)의 방만 비운다.
+    session_id가 지정되면 해당 세션만 비우고, 아니면 로그인 계정의 방을 비운다.
     """
     with store.lock:
         _ensure_state(store.state)
         r = room_for_identity(email, room)
-        if room is not None or r != DEFAULT_ROOM:
+        if session_id is not None:
+            sid = normalize_session_id(session_id)
+            hidden = sum(1 for i in visible_items() if item_room(i) == r and item_session_id(i) == sid)
+            store.state.setdefault("cleared_by_session", {})[f"{r}:{sid}"] = store.state["next_seq"]
+        elif room is not None or r != DEFAULT_ROOM:
             hidden = sum(1 for i in visible_items() if item_room(i) == r)
             store.state.setdefault("cleared_by_room", {})[r] = store.state["next_seq"]
         else:
