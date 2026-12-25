@@ -36,6 +36,7 @@ from typing import Literal, Optional, Union
 import httpx
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, model_validator
 
@@ -241,6 +242,7 @@ class FileStore:
     def __init__(self, path: str):
         self.path = Path(path)
         self.lock = threading.Lock()
+        self.version = 1
         self.state = _empty_state()
         if self.path.exists():
             try:
@@ -249,15 +251,17 @@ class FileStore:
                 self.state = _empty_state()
         _ensure_state(self.state)
 
-    def save(self) -> None:
+    def save(self, notify: bool = True) -> None:
         _ensure_state(self.state)
         _trim(self.state)
         tmp = self.path.with_suffix(".tmp")
         tmp.parent.mkdir(parents=True, exist_ok=True)
         tmp.write_text(json.dumps(self.state, ensure_ascii=False), encoding="utf-8")
         tmp.replace(self.path)
-        event_hub.notify("state")
-        cloud_responder.trigger()
+        if notify:
+            self.version += 1
+            event_hub.notify("state")
+            cloud_responder.trigger()
 
 
 class PostgresStore:
@@ -278,34 +282,56 @@ class PostgresStore:
         self._Jsonb = Jsonb
         self.url = database_url
         self.lock = threading.Lock()
+        self.version = 1
+        self._conn = None
         self.state = _empty_state()
-        with self._connect() as conn:
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS state ("
-                "id integer PRIMARY KEY, "
-                "data jsonb NOT NULL, "
-                "updated_at timestamptz NOT NULL DEFAULT now())"
-            )
-            row = conn.execute("SELECT data FROM state WHERE id = 1").fetchone()
-            if row and isinstance(row[0], dict):
-                self.state = row[0]
-            _ensure_state(self.state)
+        conn = self._get_conn()
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS state ("
+            "id integer PRIMARY KEY, "
+            "data jsonb NOT NULL, "
+            "updated_at timestamptz NOT NULL DEFAULT now())"
+        )
+        row = conn.execute("SELECT data FROM state WHERE id = 1").fetchone()
+        if row and isinstance(row[0], dict):
+            self.state = row[0]
+        _ensure_state(self.state)
 
     def _connect(self):
         return self._psycopg.connect(self.url, autocommit=True, connect_timeout=10)
 
-    def save(self) -> None:
+    def _get_conn(self):
+        if self._conn is None or getattr(self._conn, "closed", True):
+            self._conn = self._connect()
+        return self._conn
+
+    def _reset_conn(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+
+    def save(self, notify: bool = True) -> None:
         _ensure_state(self.state)
         _trim(self.state)
-        with self._connect() as conn:
-            conn.execute(
-                "INSERT INTO state (id, data, updated_at) VALUES (1, %s, now()) "
-                "ON CONFLICT (id) DO UPDATE "
-                "SET data = EXCLUDED.data, updated_at = now()",
-                (self._Jsonb(self.state),),
-            )
-        event_hub.notify("state")
-        cloud_responder.trigger()
+        sql = (
+            "INSERT INTO state (id, data, updated_at) VALUES (1, %s, now()) "
+            "ON CONFLICT (id) DO UPDATE "
+            "SET data = EXCLUDED.data, updated_at = now()"
+        )
+        params = (self._Jsonb(self.state),)
+        try:
+            self._get_conn().execute(sql, params)
+        except Exception:
+            # Reconnect once if Neon idle-closed the pooled TCP/TLS socket
+            self._reset_conn()
+            self._get_conn().execute(sql, params)
+        if notify:
+            self.version += 1
+            event_hub.notify("state")
+            cloud_responder.trigger()
 
 
 class EventHub:
@@ -987,12 +1013,29 @@ class SessionDeleteIn(BaseModel):
 
 app = FastAPI(title="AI 비서실 릴레이")
 
+class SafeGZipMiddleware:
+    """Compress JSON payloads >= 500B while bypassing SSE streaming (/api/chat/events)."""
+
+    def __init__(self, app, minimum_size: int = 500) -> None:
+        self.app = app
+        self._gzip = GZipMiddleware(app, minimum_size=minimum_size)
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http" and scope.get("path") == "/api/chat/events":
+            await self.app(scope, receive, send)
+            return
+        await self._gzip(scope, receive, send)
+
+
+app.add_middleware(SafeGZipMiddleware, minimum_size=500)
+
 _origins = [o.strip() for o in env("ALLOWED_ORIGINS").split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_origins or ["http://localhost:8000"],
     allow_methods=["GET", "POST", "DELETE"],
-    allow_headers=["Authorization", "Content-Type", "X-API-Key"],
+    allow_headers=["Authorization", "Content-Type", "X-API-Key", "If-None-Match"],
+    expose_headers=["ETag"],
 )
 
 
@@ -1109,7 +1152,7 @@ def ensure_room_sessions(room: str) -> list[dict]:
     return sessions
 
 
-def visible_sessions(room: str) -> list[dict]:
+def visible_sessions(room: str, precomputed_visible: Optional[list[dict]] = None) -> list[dict]:
     r = normalize_room(room)
     sessions = ensure_room_sessions(r)
     # 모든 세션이 숨겨져 있으면 기본 회의실을 빈 상태로 복구
@@ -1129,7 +1172,8 @@ def visible_sessions(room: str) -> list[dict]:
                 "hidden": False,
             })
     counts: dict[str, int] = defaultdict(int)
-    for i in visible_items():
+    source_items = precomputed_visible if precomputed_visible is not None else visible_items()
+    for i in source_items:
         if item_room(i) == r and not i.get("passed"):
             counts[item_session_id(i)] += 1
     out = []
@@ -2059,8 +2103,10 @@ def feed_payload(agent: bool = False, room: Optional[str] = None, session_id: Op
     )
     # 안건 대화는 화면 비우기와 무관하게 보존·복원된다(안건별 분리 표시).
     # 일반 대화(agenda_id 없음)만 비우기 기준선을 따른다.
-    shown_items = store.state["items"] if agent else [
-        i for i in store.state["items"]
+    all_items = store.state["items"]
+    vis_all = [i for i in all_items if is_visible(i)]
+    shown_items = all_items if agent else [
+        i for i in all_items
         if is_visible(i) or i.get("agenda_id")]
     if target_room is not None:
         shown_items = [i for i in shown_items if item_room(i) == target_room]
@@ -2129,21 +2175,32 @@ def feed_payload(agent: bool = False, room: Optional[str] = None, session_id: Op
             "agendas": visible_agendas(),
             "cleared_at": store.state.get("cleared_at"),
             "cleared_before_seq": store.state.get("cleared_before_seq", 0),
-            "hidden_count": len(store.state["items"]) - len(visible_items()),
-            "total_items": len(store.state["items"]),
+            "hidden_count": len(all_items) - len(vis_all),
+            "total_items": len(all_items),
             "room": target_room or DEFAULT_ROOM,
             "session_id": target_session,
-            "sessions": visible_sessions(target_room or DEFAULT_ROOM)}
+            "sessions": visible_sessions(target_room or DEFAULT_ROOM, precomputed_visible=vis_all)}
 
 
 @app.get("/api/chat/feed", dependencies=[Depends(rate_limit)])
 def chat_feed(
     room: Optional[str] = None,
     session_id: Optional[str] = None,
+    if_none_match: Optional[str] = Header(default=None),
     email: str = Depends(require_session_or_api_key),
 ):
     effective = room_for_identity(email, room)
-    return feed_payload(room=effective, session_id=session_id)
+    norm_sid = (
+        normalize_session_id(session_id)
+        if session_id is not None and session_id.strip().lower() != "all"
+        else "all"
+    )
+    ver = getattr(store, "version", 0)
+    etag = f'W/"{effective}:{norm_sid}:{ver}"'
+    if if_none_match and if_none_match.strip() == etag:
+        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
+    payload = feed_payload(room=effective, session_id=session_id)
+    return JSONResponse(content=payload, headers={"ETag": etag, "Cache-Control": "no-cache"})
 
 
 @app.get("/api/chat/sessions", dependencies=[Depends(rate_limit)])
@@ -2369,11 +2426,16 @@ def chat_conclusion(body: ConclusionIn):
 @app.post("/api/chat/ack", dependencies=[Depends(rate_limit)])
 def chat_ack(body: AckIn, email: str = Depends(require_session_or_api_key)):
     ids = set(body.ids)
+    if not ids:
+        return {"ok": True}
     with store.lock:
+        changed = False
         for i in store.state["items"]:
-            if i["id"] in ids:
+            if i["id"] in ids and not i.get("acked"):
                 i["acked"] = True
-        store.save()
+                changed = True
+        if changed:
+            store.save(notify=False)
     return {"ok": True}
 
 
