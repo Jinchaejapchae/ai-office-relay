@@ -25,6 +25,7 @@ import hmac
 import json
 import os
 import re
+import secrets
 import threading
 import time
 import uuid
@@ -179,9 +180,17 @@ def now_iso() -> str:
 # ---------------------------------------------------------------- 상태 저장
 
 def _empty_state() -> dict:
-    return {"items": [], "meetings": {}, "agendas": [],
+    return {"items": [], "meetings": {}, "agendas": [], "rooms": {},
+            "agent_status": {},
             "cleared_before_seq": 0, "cleared_at": None, "next_seq": 1,
             "guide_downloads": {"total": 0, "days": {}}}
+
+
+def env_int(name: str, default: int) -> int:
+    try:
+        return max(1, int(env(name, str(default))))
+    except ValueError:
+        return default
 
 
 def _ensure_state(state: dict) -> dict:
@@ -189,6 +198,13 @@ def _ensure_state(state: dict) -> dict:
     state.setdefault("items", [])
     state.setdefault("meetings", {})
     state.setdefault("agendas", [])
+    # 멀티룸 레지스트리: {room: {key_hash, owner_email, created_at}}
+    # 방 키 원문은 저장하지 않고 sha256 해시만 둔다.
+    if not isinstance(state.get("rooms"), dict):
+        state["rooms"] = {}
+    # 비서 상태: {room: {source: {status, reset_at, updated_at}}}
+    if not isinstance(state.get("agent_status"), dict):
+        state["agent_status"] = {}
     state.setdefault("sessions_by_room", {})
     state.setdefault("cleared_by_session", {})
     state.setdefault("cleared_before_seq", 0)
@@ -225,13 +241,23 @@ def _ensure_state(state: dict) -> dict:
 
 
 def _trim(state: dict) -> None:
-    """상한 초과 시 오래된 done+acked부터 정리. pending은 절대 지우지 않는다."""
-    items = state["items"]
-    if len(items) > MAX_ITEMS:
-        removable = [i for i in items if i["status"] == "done" and i.get("acked")]
-        excess = len(items) - MAX_ITEMS
-        drop_ids = {i["id"] for i in removable[:excess]}
-        state["items"] = [i for i in items if i["id"] not in drop_ids]
+    """방별 상한 초과 시 오래된 done+acked부터 정리. pending은 절대 지우지 않는다.
+
+    한 방의 대화가 다른 방 항목을 밀어내지 않도록 방 단위로 센다.
+    """
+    by_room: dict[str, list[dict]] = {}
+    for i in state["items"]:
+        by_room.setdefault(item_room(i), []).append(i)
+    max_items = env_int("ROOM_MAX_ITEMS", MAX_ITEMS)
+    drop_ids = set()
+    for room_items in by_room.values():
+        if len(room_items) > max_items:
+            removable = [i for i in room_items
+                         if i["status"] == "done" and i.get("acked")]
+            excess = len(room_items) - max_items
+            drop_ids.update(i["id"] for i in removable[:excess])
+    if drop_ids:
+        state["items"] = [i for i in state["items"] if i["id"] not in drop_ids]
 
 
 class FileStore:
@@ -413,6 +439,11 @@ class CloudResponder:
             for item in store.state["items"]:
                 if item.get("status") != "pending":
                     continue
+                # 서버 API 키로 답하는 클라우드 응답자는 기본 방과
+                # 환경변수로 설정한 방까지만. 동적 발급 방은 각자
+                # 비서 세션이 답한다(남의 방에 서버 키로 답하지 않음).
+                if item_room(item) in dynamic_rooms():
+                    continue
                 src = item.get("source")
                 if src not in agents:
                     continue
@@ -488,17 +519,17 @@ class CloudResponder:
             msg = str(item.get("message") or "")
             mentioned = find_mentions(msg)
             if mentioned and source not in mentioned and source not in (item.get("mentioned") or []):
-                chat_reply(ReplyIn(id=item_id, **{"pass": True}), locked_room=None)
+                chat_reply(ReplyIn(id=item_id, **{"pass": True}), ident={"room": None, "role": "admin", "source": None})
                 return
             if CLOUD_SENSITIVE_RE.search(msg):
                 chat_reply(ReplyIn(
                     id=item_id,
                     reply="메일·결제·삭제·게시·예약이나 민감 정보가 포함된 요청은 바로 실행하지 않아요. 진행해도 괜찮을지 한 번만 확인해 주세요! (근거: 비서실 안전 규칙)",
-                ), locked_room=None)
+                ), ident={"room": None, "role": "admin", "source": None})
                 return
             if item.get("meeting_id") and item.get("mode") == "free":
                 try:
-                    claim = chat_claim(ClaimIn(meeting_id=item["meeting_id"], source=source), locked_room=None)
+                    claim = chat_claim(ClaimIn(meeting_id=item["meeting_id"], source=source), ident={"room": None, "role": "admin", "source": None})
                     if claim.get("position", 1) > 1 and source not in (item.get("mentioned") or []):
                         # Wait cleanly until position 1 finishes and triggers next dispatch.
                         return
@@ -509,7 +540,7 @@ class CloudResponder:
             ctx_lines = [f"- {c.get('name', '?')}: {str(c.get('text') or '')[:180]}" for c in ctx]
             reply_text = self._call_gemini(source, item, ctx_lines)
             if reply_text:
-                chat_reply(ReplyIn(id=item_id, reply=reply_text), locked_room=None)
+                chat_reply(ReplyIn(id=item_id, reply=reply_text), ident={"room": None, "role": "admin", "source": None})
         except Exception as exc:
             self.last_error = f"{source}/handle: {type(exc).__name__}: {str(exc)[:120]}"
             print(f"[cloud-responder] {self.last_error}", flush=True)
@@ -556,6 +587,7 @@ def attachment_meta(row: dict) -> dict:
         "content_type": row["content_type"],
         "size": row["size"],
         "kind": attachment_kind(row["content_type"]),
+        "room": normalize_room(row.get("room")),
         "url": f"/api/chat/attachment/{row['id']}?t={attachment_token(row['id'])}",
     }
 
@@ -592,21 +624,25 @@ class FileAttachments:
         row = self.rows.get(attachment_id)
         if row is None:
             return None
-        meta = {k: row[k] for k in
+        meta = {k: row.get(k) for k in
                 ("id", "filename", "content_type", "size", "created_at",
-                 "uploaded_by")}
+                 "uploaded_by", "room")}
         return meta, base64.b64decode(row["data"])
 
     def meta(self, attachment_id: str) -> Optional[dict]:
         row = self.rows.get(attachment_id)
         if row is None:
             return None
-        return {k: row[k] for k in
+        return {k: row.get(k) for k in
                 ("id", "filename", "content_type", "size", "created_at",
-                 "uploaded_by")}
+                 "uploaded_by", "room")}
 
     def total_size(self) -> int:
         return sum(r["size"] for r in self.rows.values())
+
+    def room_size(self, room: str) -> int:
+        return sum(r["size"] for r in self.rows.values()
+                   if normalize_room(r.get("room")) == normalize_room(room))
 
     def delete(self, attachment_id: str) -> bool:
         with self.lock:
@@ -636,6 +672,9 @@ class PostgresAttachments:
                 "uploaded_by text NOT NULL DEFAULT '', "
                 "created_at timestamptz NOT NULL DEFAULT now())"
             )
+            conn.execute(
+                "ALTER TABLE attachments ADD COLUMN IF NOT EXISTS "
+                "room text NOT NULL DEFAULT 'lee'")
 
     def _connect(self):
         return self._psycopg.connect(self.url, autocommit=True, connect_timeout=10)
@@ -644,24 +683,25 @@ class PostgresAttachments:
         with self._connect() as conn:
             conn.execute(
                 "INSERT INTO attachments "
-                "(id, filename, content_type, size, data, uploaded_by) "
-                "VALUES (%s, %s, %s, %s, %s, %s)",
+                "(id, filename, content_type, size, data, uploaded_by, room) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s)",
                 (row["id"], row["filename"], row["content_type"],
-                 row["size"], data, row["uploaded_by"]),
+                 row["size"], data, row["uploaded_by"],
+                 normalize_room(row.get("room"))),
             )
 
     def get(self, attachment_id: str) -> Optional[tuple[dict, bytes]]:
         with self._connect() as conn:
             found = conn.execute(
                 "SELECT id, filename, content_type, size, data, uploaded_by, "
-                "created_at FROM attachments WHERE id = %s",
+                "created_at, room FROM attachments WHERE id = %s",
                 (attachment_id,),
             ).fetchone()
         if found is None:
             return None
         meta = {"id": found[0], "filename": found[1],
                 "content_type": found[2], "size": found[3],
-                "uploaded_by": found[5],
+                "uploaded_by": found[5], "room": found[7],
                 "created_at": found[6].isoformat() if found[6] else None}
         return meta, bytes(found[4])
 
@@ -669,20 +709,27 @@ class PostgresAttachments:
         with self._connect() as conn:
             found = conn.execute(
                 "SELECT id, filename, content_type, size, uploaded_by, "
-                "created_at FROM attachments WHERE id = %s",
+                "created_at, room FROM attachments WHERE id = %s",
                 (attachment_id,),
             ).fetchone()
         if found is None:
             return None
         return {"id": found[0], "filename": found[1],
                 "content_type": found[2], "size": found[3],
-                "uploaded_by": found[4],
+                "uploaded_by": found[4], "room": found[6],
                 "created_at": found[5].isoformat() if found[5] else None}
 
     def total_size(self) -> int:
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT COALESCE(SUM(size), 0) FROM attachments").fetchone()
+        return int(row[0]) if row else 0
+
+    def room_size(self, room: str) -> int:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(SUM(size), 0) FROM attachments "
+                "WHERE room = %s", (normalize_room(room),)).fetchone()
         return int(row[0]) if row else 0
 
     def delete(self, attachment_id: str) -> bool:
@@ -705,8 +752,11 @@ def make_attachments():
 attachments_store = make_attachments()
 
 
-def resolve_attachments(ids: list[str]) -> list[dict]:
-    """첨부 id 목록 검증 후 메타데이터로 변환. 없는 id는 404."""
+def resolve_attachments(ids: list[str], room: Optional[str] = None) -> list[dict]:
+    """첨부 id 목록 검증 후 메타데이터로 변환. 없는 id는 404.
+
+    room이 주어지면 다른 방 첨부는 붙일 수 없다(방 격리).
+    """
     if len(ids) > MAX_ATTACHMENTS_PER_MESSAGE:
         raise HTTPException(
             status_code=422,
@@ -717,6 +767,8 @@ def resolve_attachments(ids: list[str]) -> list[dict]:
         if row is None:
             raise HTTPException(status_code=404,
                                 detail="첨부 파일을 찾을 수 없음")
+        if room is not None and normalize_room(row.get("room")) != normalize_room(room):
+            raise HTTPException(status_code=403, detail="다른 방의 첨부 파일입니다")
         resolved.append(attachment_meta(row))
     return resolved
 
@@ -736,22 +788,31 @@ _rate: dict[str, deque] = defaultdict(deque)
 _rate_lock = threading.Lock()
 
 
+def _check_bucket(key: str, limit: int, now: float) -> None:
+    bucket = _rate[key]
+    while bucket and bucket[0] <= now - 60:
+        bucket.popleft()
+    if len(bucket) >= limit:
+        retry_after = max(1, int(bucket[0] + 60 - now))
+        raise HTTPException(
+            status_code=429,
+            detail="요청 제한 초과",
+            headers={"Retry-After": str(retry_after)},
+        )
+    bucket.append(now)
+
+
 def rate_limit(request: Request) -> None:
-    limit = int(env("RATE_LIMIT_PER_MIN", "300"))
-    key = f"{request.client.host if request.client else '?'}:{request.url.path}"
+    """IP·경로 제한 + 방별 제한(한 방이 서버 전체를 채우지 못하게)."""
     now = time.time()
     with _rate_lock:
-        bucket = _rate[key]
-        while bucket and bucket[0] <= now - 60:
-            bucket.popleft()
-        if len(bucket) >= limit:
-            retry_after = max(1, int(bucket[0] + 60 - now))
-            raise HTTPException(
-                status_code=429,
-                detail="요청 제한 초과",
-                headers={"Retry-After": str(retry_after)},
-            )
-        bucket.append(now)
+        _check_bucket(
+            f"{request.client.host if request.client else '?'}:{request.url.path}",
+            env_int("RATE_LIMIT_PER_MIN", 300), now)
+        room = _room_for_rate(request)
+        if room is not None:
+            _check_bucket(f"room:{room}",
+                          env_int("ROOM_RATE_LIMIT_PER_MIN", 600), now)
 
 
 # ---------------------------------------------------------------- 인증
@@ -762,25 +823,151 @@ def require_api_key(x_api_key: str = Header(default="")) -> None:
         raise HTTPException(status_code=401, detail="API 키 인증 실패")
 
 
-def require_agent_key(x_api_key: str = Header(default="")) -> Optional[str]:
-    """Accept RELAY_SHARED_KEY (returns None = shared) or ROOM_API_KEYS (returns locked room)."""
-    expected = env("RELAY_SHARED_KEY")
-    if expected and x_api_key and hmac.compare_digest(x_api_key, expected):
+def _key_hash(key: str) -> str:
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+def dynamic_rooms() -> dict:
+    """관리자 API로 만든 방 레지스트리. {room: {key_hash, owner_email, created_at}}"""
+    _ensure_state(store.state)
+    return store.state["rooms"]
+
+
+def key_identity(x_api_key: str) -> Optional[dict]:
+    """API 키 → {room, role, source}. role: admin|owner|agent|legacy.
+
+    - admin: RELAY_SHARED_KEY (기존 동작 그대로, 전 방)
+    - owner: 방 소유자(사람) 키. 지시·승인 등 사람 행동 전용
+    - agent: 비서 키. source가 있으면 그 비서로 발신자가 고정된다
+    - legacy: 역할 분리 전에 발급된 방 키/환경변수 방 키. 하위 호환으로
+      사람·비서 양쪽을 허용하되, 역할 키로 교체 후 폐기하는 것을 권장한다
+    """
+    if not x_api_key:
         return None
-    if x_api_key:
-        for room, key in room_api_keys().items():
-            if hmac.compare_digest(x_api_key, key):
-                return room
-    raise HTTPException(status_code=401, detail="API 키 인증 실패")
+    expected = env("RELAY_SHARED_KEY")
+    if expected and hmac.compare_digest(x_api_key, expected):
+        return {"room": None, "role": "admin", "source": None}
+    for room, key in room_api_keys().items():
+        if hmac.compare_digest(x_api_key, key):
+            return {"room": room, "role": "legacy", "source": None}
+    digest = _key_hash(x_api_key)
+    for room, info in dynamic_rooms().items():
+        info = info or {}
+        room = normalize_room(room)
+        checks = (("legacy", info.get("key_hash"), None),
+                  ("owner", info.get("owner_key_hash"), None),
+                  ("agent", info.get("agent_key_hash"), None))
+        for role, stored, source in checks:
+            if stored and hmac.compare_digest(digest, stored):
+                return {"room": room, "role": role, "source": source}
+        for source, stored in (info.get("agent_keys") or {}).items():
+            if stored and hmac.compare_digest(digest, stored):
+                return {"room": room, "role": "agent", "source": source}
+    return None
+
+
+def room_for_api_key(x_api_key: str) -> Optional[str]:
+    """방 키면 그 방 이름을 반환(역할 무관, 하위 호환용)."""
+    ident = key_identity(x_api_key)
+    return ident["room"] if ident else None
+
+
+def has_room_keys() -> bool:
+    return bool(room_api_keys() or dynamic_rooms())
+
+
+def require_agent_identity(x_api_key: str = Header(default="")) -> dict:
+    """비서 전용 엔드포인트 인증. 사람(소유자) 키로는 비서를 사칭할 수 없다."""
+    ident = key_identity(x_api_key)
+    if ident is None:
+        raise HTTPException(status_code=401, detail="API 키 인증 실패")
+    if ident["role"] == "owner":
+        raise HTTPException(status_code=403,
+                            detail="소유자 키로는 비서 행동을 할 수 없습니다")
+    return ident
+
+
+def require_agent_key(x_api_key: str = Header(default="")) -> Optional[str]:
+    """RELAY_SHARED_KEY면 None(기본 방/관리자), 방 키면 잠긴 방 이름을 반환."""
+    return require_agent_identity(x_api_key)["room"]
+
+
+def enforce_agent_source(ident: dict, source: Optional[str]) -> str:
+    """비서별 키면 발신자를 키에서 결정한다. 다른 비서 이름 사용은 거부."""
+    bound = ident.get("source")
+    if bound:
+        if source and source != bound:
+            raise HTTPException(
+                status_code=403,
+                detail=f"이 키는 {bound} 전용입니다. 발신자를 바꿀 수 없습니다")
+        return bound
+    return source or "muse"
+
+
+def _room_for_rate(request: Request) -> Optional[str]:
+    """방별 요청 제한용 방 판정. 인증 실패 요청은 방 제한 대상이 아니다."""
+    try:
+        ident = key_identity(request.headers.get("x-api-key", ""))
+        if ident and ident["room"]:
+            return ident["room"]
+        auth = request.headers.get("authorization", "")
+        if auth.startswith("Bearer "):
+            body = auth[7:].rsplit(".", 1)[0]
+            payload = json.loads(
+                base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+            email = str(payload.get("email", "")).lower()
+            locked = identity_locked_room(email)
+            if locked:
+                return locked
+    except Exception:
+        return None
+    return None
 
 
 def agent_visible_room(locked_room: Optional[str], source: str) -> Optional[str]:
     """Room scope for agent signal/pending. Wife's key is locked to wife; lee's Muse is locked to lee when ROOM_API_KEYS is set."""
     if isinstance(locked_room, str):
         return locked_room
-    if source == "muse" and room_api_keys():
+    if source == "muse" and has_room_keys():
         return DEFAULT_ROOM
     return None
+
+
+def agent_status_for(room: Optional[str]) -> dict:
+    """방의 비서 상태 {source: {status, reset_at, updated_at}}."""
+    if room is None:
+        return {}
+    _ensure_state(store.state)
+    return dict(store.state["agent_status"].get(normalize_room(room)) or {})
+
+
+def set_agent_status(room: str, source: str, status: str,
+                     reset_at: Optional[str] = None) -> dict:
+    """비서 상태 기록. 한도 소진으로 새로 바뀌면 방에 고정 문구로 한 번 안내한다.
+
+    store.lock 안에서 호출할 것. 초기화 시각을 모르면 추측하지 않는다.
+    """
+    _ensure_state(store.state)
+    room = normalize_room(room)
+    room_status = store.state["agent_status"].setdefault(room, {})
+    prev = room_status.get(source) or {}
+    entry = {"status": status, "reset_at": reset_at,
+             "updated_at": now_iso()}
+    room_status[source] = entry
+    if status == "quota_exceeded" and (
+            prev.get("status") != "quota_exceeded"
+            or prev.get("reset_at") != reset_at):
+        if reset_at:
+            text = (f"사용량 한도가 가득 찼습니다. "
+                    f"다음 초기화는 {reset_at}입니다.")
+        else:
+            text = ("사용량 한도가 가득 찼습니다. "
+                    "초기화 시각은 확인되지 않았습니다.")
+        store.state["items"].append(new_item(
+            message="", source=source, kind="quota_notice", status="done",
+            acked=True, reply=text, replied_at=now_iso(), room=room,
+            participants=[source]))
+    return entry
 
 
 def make_session_token(email: str) -> str:
@@ -807,7 +994,8 @@ def require_session(authorization: str = Header(default="")) -> str:
         raise HTTPException(status_code=401, detail="세션 토큰 해석 실패")
     if payload.get("exp", 0) < time.time():
         raise HTTPException(status_code=401, detail="세션 만료")
-    if payload.get("email", "").lower() not in allowed_emails():
+    email = payload.get("email", "").lower()
+    if email not in allowed_emails() and email not in room_owner_emails():
         raise HTTPException(status_code=403, detail="허용되지 않은 계정")
     return payload["email"]
 
@@ -827,8 +1015,12 @@ def room_api_keys() -> dict[str, str]:
 
 
 def room_by_email_map() -> dict[str, str]:
-    """Parse ROOM_BY_EMAIL='wife@gmail.com:wife' -> {'wife@gmail.com': 'wife'}."""
+    """ROOM_BY_EMAIL 환경변수 + 동적 방 소유자 이메일을 합친 매핑."""
     out: dict[str, str] = {}
+    for room, info in dynamic_rooms().items():
+        em = ((info or {}).get("owner_email") or "").strip().lower()
+        if em:
+            out[em] = normalize_room(room)
     for entry in env("ROOM_BY_EMAIL").split(","):
         if ":" not in entry:
             continue
@@ -839,10 +1031,45 @@ def room_by_email_map() -> dict[str, str]:
     return out
 
 
+def room_owner_emails() -> set[str]:
+    return set(room_by_email_map().keys())
+
+
+def identity_parts(identity: str) -> tuple[Optional[str], str, Optional[str]]:
+    """신원 문자열 → (방, 역할, 비서). 역할: admin|owner|agent|legacy|session."""
+    if identity.startswith("room:"):
+        parts = identity.split(":")
+        room = normalize_room(parts[1]) if len(parts) > 1 else DEFAULT_ROOM
+        role = parts[2] if len(parts) > 2 else "legacy"
+        source = parts[3] if len(parts) > 3 else None
+        return room, role, source
+    if identity == "agent":
+        return None, "admin", None
+    return None, "session", None
+
+
+def identity_locked_room(identity: str) -> Optional[str]:
+    """이 신원이 한 방에 잠겨 있으면 그 방, 관리자(공유 키/대표 계정)면 None."""
+    room, _role, _source = identity_parts(identity)
+    if room is not None:
+        return room
+    if identity == "agent":
+        return None
+    em = identity.strip().lower()
+    mapping = room_by_email_map()
+    if em in mapping:
+        return mapping[em]
+    allowed = [e.strip().lower() for e in env("ALLOWED_EMAILS").split(",") if e.strip()]
+    if allowed and em != allowed[0]:
+        return normalize_room(em.split("@", 1)[0])
+    return None
+
+
 def room_for_identity(identity: str, requested_room: Optional[str] = None) -> str:
     """Resolve the effective room for a logged-in user/key. Non-primary accounts are strictly locked to their own room."""
-    if identity.startswith("room:"):
-        return normalize_room(identity.removeprefix("room:"))
+    room, _role, _source = identity_parts(identity)
+    if room is not None:
+        return room
     if identity != "agent":
         em = identity.strip().lower()
         mapping = room_by_email_map()
@@ -856,17 +1083,30 @@ def room_for_identity(identity: str, requested_room: Optional[str] = None) -> st
     return DEFAULT_ROOM
 
 
+def require_owner_identity(identity: str) -> None:
+    """사람 행동(지시·승인·종료·비우기 등)은 비서 키로 할 수 없다.
+
+    legacy 방 키와 관리자 키, 로그인 세션은 하위 호환으로 허용한다.
+    """
+    _room, role, _source = identity_parts(identity)
+    if role == "agent":
+        raise HTTPException(
+            status_code=403,
+            detail="비서 키로는 소유자 행동을 할 수 없습니다")
+
+
 def require_session_or_api_key(
     authorization: str = Header(default=""),
     x_api_key: str = Header(default=""),
 ) -> str:
-    expected = env("RELAY_SHARED_KEY")
-    if expected and x_api_key and hmac.compare_digest(x_api_key, expected):
-        return "agent"
-    if x_api_key:
-        for room, key in room_api_keys().items():
-            if hmac.compare_digest(x_api_key, key):
-                return f"room:{room}"
+    ident = key_identity(x_api_key)
+    if ident is not None:
+        if ident["role"] == "admin":
+            return "agent"
+        suffix = "" if ident["role"] == "legacy" else f":{ident['role']}"
+        if ident.get("source"):
+            suffix += f":{ident['source']}"
+        return f"room:{ident['room']}{suffix}"
     return require_session(authorization)
 
 
@@ -978,7 +1218,28 @@ class AgentMessageIn(BaseModel):
                                    max_length=MAX_ATTACHMENTS_PER_MESSAGE)
 
 
+class RoomCreateIn(BaseModel):
+    room: str = Field(min_length=1, max_length=32)
+    owner_email: Optional[str] = Field(default=None, max_length=200)
+
+
+class RotateKeyIn(BaseModel):
+    # legacy: 역할 분리 전 방 키(기본, 하위 호환), owner: 소유자 키, agent: 비서 공용 키
+    role: Literal["legacy", "owner", "agent"] = "legacy"
+
+
+class AgentKeyIn(BaseModel):
+    source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori", "antigravity"]
+
+
+class AgentStatusIn(BaseModel):
+    source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori", "antigravity"]
+    status: Literal["ok", "quota_exceeded", "offline"] = "ok"
+    reset_at: Optional[str] = Field(default=None, max_length=64)
+
+
 class AgendaIn(BaseModel):
+    room: Optional[str] = Field(default=None, max_length=32)
     title: str = Field(min_length=1, max_length=300)
     # 안건으로 회의 시작 시 바로 초대할 비서들 (참가자로 켜지고 @지목 전달)
     invitees: list[Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori", "antigravity"]] = Field(default_factory=list)
@@ -1099,13 +1360,19 @@ def item_text(item: dict) -> str:
     return item.get("reply") or item.get("message") or ""
 
 
-def resolve_reply(reply_to: Optional[str]) -> tuple[Optional[str], Optional[dict]]:
-    """reply_to 검증 + 인용 스냅샷. 원본이 화면에서 숨겨져도 인용은 남는다."""
+def resolve_reply(reply_to: Optional[str],
+                  room: Optional[str] = None) -> tuple[Optional[str], Optional[dict]]:
+    """reply_to 검증 + 인용 스냅샷. 원본이 화면에서 숨겨져도 인용은 남는다.
+
+    room이 주어지면 다른 방 메시지는 인용할 수 없다(방 격리).
+    """
     if not reply_to:
         return None, None
     original = find_item(reply_to)
     if original is None:
         raise HTTPException(status_code=404, detail="답글 원본 메시지를 찾을 수 없음")
+    if room is not None and item_room(original) != normalize_room(room):
+        raise HTTPException(status_code=403, detail="다른 방의 메시지입니다")
     text = " ".join(item_text(original).split())
     quote = {
         "id": original["id"],
@@ -1225,10 +1492,16 @@ def touch_display(item: dict) -> None:
     store.state["next_seq"] += 1
 
 
-def visible_agendas() -> list[dict]:
-    """목록에 표시할 안건. 숨김(soft delete) 안건은 데이터만 보존한다."""
+def visible_agendas(room: Optional[str] = None) -> list[dict]:
+    """목록에 표시할 안건. 숨김(soft delete) 안건은 데이터만 보존한다.
+
+    room이 주어지면 그 방 안건만(방 없는 옛 안건은 기본 방 소속).
+    """
     _ensure_state(store.state)
-    return [a for a in store.state["agendas"] if not a.get("hidden")]
+    out = [a for a in store.state["agendas"] if not a.get("hidden")]
+    if room is not None:
+        out = [a for a in out if item_room(a) == normalize_room(room)]
+    return out
 
 
 def find_agenda(agenda_id: Optional[str]) -> Optional[dict]:
@@ -1456,23 +1729,157 @@ async def auth_google(body: GoogleAuthIn):
     email = (info.get("email") or "").lower()
     if info.get("email_verified") not in (True, "true"):
         raise HTTPException(status_code=401, detail="이메일 미인증 계정")
-    if email not in allowed_emails():
+    if email not in allowed_emails() and email not in room_owner_emails():
         raise HTTPException(status_code=403, detail="허용되지 않은 계정")
-    return {"session_token": make_session_token(email), "email": email}
+    return {"session_token": make_session_token(email), "email": email,
+            "room": room_for_identity(email)}
+
+
+# ---------------------------------------------------------------- 방 관리 (관리자 전용)
+# RELAY_SHARED_KEY가 관리자 키다. 방 키 원문은 발급 응답에서 한 번만 보여주고
+# 서버에는 sha256 해시만 저장한다.
+
+OPERATOR_NOTICE = (
+    "이 비서실은 서버 운영자가 대화 내용을 열람할 수 있는 구조입니다. "
+    "민감한 정보는 올리지 마세요.")
+
+
+@app.post("/api/admin/rooms", dependencies=[Depends(rate_limit),
+                                         Depends(require_api_key)])
+def admin_create_room(body: RoomCreateIn):
+    room = normalize_room(body.room)
+    if room != body.room.strip().lower() or room == DEFAULT_ROOM:
+        raise HTTPException(status_code=422,
+                            detail="방 이름은 영문 소문자·숫자·-·_ 만 가능합니다")
+    owner = (body.owner_email or "").strip().lower() or None
+    if owner and "@" not in owner:
+        raise HTTPException(status_code=422, detail="owner_email 형식 오류")
+    with store.lock:
+        if room in dynamic_rooms() or room in room_api_keys():
+            raise HTTPException(status_code=409, detail="이미 있는 방입니다")
+        legacy_key = secrets.token_urlsafe(32)
+        owner_key = secrets.token_urlsafe(32)
+        agent_key = secrets.token_urlsafe(32)
+        dynamic_rooms()[room] = {
+            # legacy 키는 하위 호환용. 역할 키로 옮긴 뒤 revoke-legacy-key로 폐기 권장
+            "key_hash": _key_hash(legacy_key),
+            "owner_key_hash": _key_hash(owner_key),
+            "agent_key_hash": _key_hash(agent_key),
+            "agent_keys": {},
+            "owner_email": owner,
+            "created_at": now_iso(),
+        }
+        store.save(notify=False)
+    return {"ok": True, "room": room, "owner_email": owner,
+            "api_key": legacy_key,
+            "owner_api_key": owner_key,
+            "agent_api_key": agent_key,
+            "operator_notice": OPERATOR_NOTICE,
+            "note": "키는 지금 한 번만 표시됩니다. owner_api_key는 사람 전용, "
+                    "agent_api_key는 비서 전용입니다. api_key(legacy)는 "
+                    "하위 호환용이니 역할 키로 옮긴 뒤 폐기해 주세요."}
+
+
+@app.get("/api/admin/rooms", dependencies=[Depends(rate_limit),
+                                        Depends(require_api_key)])
+def admin_list_rooms():
+    rooms = [{"room": DEFAULT_ROOM, "kind": "default", "owner_email": None}]
+    rooms += [{"room": r, "kind": "env", "owner_email": None}
+              for r in sorted(room_api_keys())]
+    rooms += [{"room": normalize_room(r), "kind": "dynamic",
+               "owner_email": (info or {}).get("owner_email"),
+               "created_at": (info or {}).get("created_at"),
+               "legacy_active": bool((info or {}).get("key_hash")),
+               "owner_active": bool((info or {}).get("owner_key_hash")),
+               "agent_active": bool((info or {}).get("agent_key_hash")),
+               "agent_sources": sorted(((info or {}).get("agent_keys")
+                                        or {}).keys())}
+              for r, info in sorted(dynamic_rooms().items())]
+    return {"rooms": rooms, "operator_notice": OPERATOR_NOTICE}
+
+
+@app.post("/api/admin/rooms/{room}/rotate-key",
+          dependencies=[Depends(rate_limit), Depends(require_api_key)])
+def admin_rotate_room_key(room: str, body: Optional[RotateKeyIn] = None):
+    room = normalize_room(room)
+    role = body.role if body else "legacy"
+    field = {"legacy": "key_hash", "owner": "owner_key_hash",
+             "agent": "agent_key_hash"}[role]
+    with store.lock:
+        info = dynamic_rooms().get(room)
+        if info is None:
+            raise HTTPException(status_code=404,
+                                detail="동적 방이 아닙니다(환경변수 방은 env에서 교체)")
+        api_key = secrets.token_urlsafe(32)
+        info[field] = _key_hash(api_key)
+        store.save(notify=False)
+    return {"ok": True, "room": room, "role": role, "api_key": api_key,
+            "note": "이 키는 지금 한 번만 표시됩니다. 옛 키는 즉시 무효입니다."}
+
+
+@app.post("/api/admin/rooms/{room}/agent-keys",
+          dependencies=[Depends(rate_limit), Depends(require_api_key)])
+def admin_issue_agent_key(room: str, body: AgentKeyIn):
+    """비서별 전용 키 발급. 발신자가 키에서 결정돼 다른 비서를 사칭할 수 없다."""
+    room = normalize_room(room)
+    with store.lock:
+        info = dynamic_rooms().get(room)
+        if info is None:
+            raise HTTPException(status_code=404, detail="동적 방이 아닙니다")
+        api_key = secrets.token_urlsafe(32)
+        info.setdefault("agent_keys", {})[body.source] = _key_hash(api_key)
+        store.save(notify=False)
+    return {"ok": True, "room": room, "source": body.source,
+            "api_key": api_key,
+            "note": "이 키는 지금 한 번만 표시됩니다. 해당 비서 세션에만 넣어 주세요."}
+
+
+@app.post("/api/admin/rooms/{room}/revoke-legacy-key",
+          dependencies=[Depends(rate_limit), Depends(require_api_key)])
+def admin_revoke_legacy_key(room: str):
+    """역할 분리 전 방 키 폐기. 이후 소유자/비서 키만 동작한다."""
+    room = normalize_room(room)
+    with store.lock:
+        info = dynamic_rooms().get(room)
+        if info is None:
+            raise HTTPException(status_code=404, detail="동적 방이 아닙니다")
+        info.pop("key_hash", None)
+        store.save(notify=False)
+    return {"ok": True, "room": room, "legacy_key_revoked": True}
+
+
+@app.delete("/api/admin/rooms/{room}",
+            dependencies=[Depends(rate_limit), Depends(require_api_key)])
+def admin_delete_room(room: str):
+    """방 키를 폐기한다. 대화 데이터는 보존된다."""
+    room = normalize_room(room)
+    with store.lock:
+        if dynamic_rooms().pop(room, None) is None:
+            raise HTTPException(status_code=404, detail="동적 방이 아닙니다")
+        store.save(notify=False)
+    return {"ok": True, "room": room, "key_revoked": True}
 
 
 @app.post("/api/chat/send", dependencies=[Depends(rate_limit)])
 def chat_send(body: SendIn, email: str = Depends(require_session_or_api_key)):
+    require_owner_identity(email)
+    locked = identity_locked_room(email)
+    eff_room = room_for_identity(
+        email, body.room if "room" in body.model_fields_set else None)
     with store.lock:
         _ensure_state(store.state)
-        reply_to, reply_quote = resolve_reply(body.reply_to)
-        attached = resolve_attachments(body.attachments)
         message = body.message.strip() or "(첨부 파일)"
         # 대표님 개입: 진행 중 회의에 끼어들기
         if body.meeting_id:
             meeting = store.state["meetings"].get(body.meeting_id)
             if meeting is None:
                 raise HTTPException(status_code=404, detail="회의를 찾을 수 없음")
+            if locked is not None and item_room(meeting) != locked:
+                raise HTTPException(status_code=403, detail="다른 방의 회의입니다")
+            reply_to, reply_quote = resolve_reply(body.reply_to,
+                                                  room=item_room(meeting))
+            attached = resolve_attachments(body.attachments,
+                                           room=item_room(meeting))
             # 중간 합류: 개입 시 선택된 참가자 토글과 @지목된 비서를
             # 진행 중 회의 참가자로 추가한다 (기존 참가자는 유지).
             # participants를 명시하지 않은 개입은 기본값으로 기존 회의를
@@ -1546,11 +1953,15 @@ def chat_send(body: SendIn, email: str = Depends(require_session_or_api_key)):
                     "added_participants": added_participants,
                     "agenda_id": meeting.get("agenda_id")}
 
+        reply_to, reply_quote = resolve_reply(body.reply_to, room=eff_room)
+        attached = resolve_attachments(body.attachments, room=eff_room)
         agenda = None
         if body.agenda_id:
             agenda = find_agenda(body.agenda_id)
             if agenda is None:
                 raise HTTPException(status_code=404, detail="안건을 찾을 수 없음")
+            if item_room(agenda) != eff_room:
+                raise HTTPException(status_code=403, detail="다른 방의 안건입니다")
         participants = list(dict.fromkeys(body.participants))
         if body.target:
             participants = [body.target]
@@ -1582,7 +1993,7 @@ def chat_send(body: SendIn, email: str = Depends(require_session_or_api_key)):
             "conclusion_id": None,
             "agenda_id": agenda["id"] if agenda else None,
             "agenda_title": agenda["title"] if agenda else None,
-            "room": room_for_identity(email, body.room if "room" in body.model_fields_set else None),
+            "room": eff_room,
             "session_id": normalize_session_id(body.session_id),
             "mention_only": bool(body.mention_only),
             "seq": store.state["next_seq"],
@@ -1662,9 +2073,10 @@ def chat_send(body: SendIn, email: str = Depends(require_session_or_api_key)):
 @app.get("/api/chat/signal", dependencies=[Depends(rate_limit)])
 def chat_signal(
     source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori", "antigravity"],
-    locked_room: Optional[str] = Depends(require_agent_key),
+    ident: dict = Depends(require_agent_identity),
 ):
-    target_room = agent_visible_room(locked_room, source)
+    source = enforce_agent_source(ident, source)
+    target_room = agent_visible_room(ident["room"], source)
     count = sum(
         1
         for i in store.state["items"]
@@ -1757,9 +2169,10 @@ def recent_context(limit: int = CONTEXT_LIMIT, agenda_id=None, room: Optional[st
 @app.get("/api/chat/pending", dependencies=[Depends(rate_limit)])
 def chat_pending(
     source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori", "antigravity"],
-    locked_room: Optional[str] = Depends(require_agent_key),
+    ident: dict = Depends(require_agent_identity),
 ):
-    target_room = agent_visible_room(locked_room, source)
+    source = enforce_agent_source(ident, source)
+    target_room = agent_visible_room(ident["room"], source)
     items = [
         i
         for i in store.state["items"]
@@ -1777,9 +2190,10 @@ def chat_pending(
 
 
 @app.post("/api/chat/claim", dependencies=[Depends(rate_limit)])
-def chat_claim(body: ClaimIn, locked_room: Optional[str] = Depends(require_agent_key)):
+def chat_claim(body: ClaimIn, ident: dict = Depends(require_agent_identity)):
     """발언권 신청(손들기). 먼저 신청한 순서대로 큐 형성."""
-    room_guard = locked_room if isinstance(locked_room, str) else None
+    body.source = enforce_agent_source(ident, body.source)
+    room_guard = ident["room"]
     with store.lock:
         meeting = None
         if body.meeting_id:
@@ -1952,21 +2366,27 @@ def _free_reply(body: ReplyIn, item: dict, meeting: dict) -> dict:
 
 
 @app.post("/api/chat/reply", dependencies=[Depends(rate_limit)])
-def chat_reply(body: ReplyIn, locked_room: Optional[str] = Depends(require_agent_key)):
-    room_guard = locked_room if isinstance(locked_room, str) else None
+def chat_reply(body: ReplyIn, ident: dict = Depends(require_agent_identity)):
+    room_guard = ident["room"]
     with store.lock:
         item = next((i for i in store.state["items"] if i["id"] == body.id), None)
         if item is None:
             raise HTTPException(status_code=404, detail="항목을 찾을 수 없음")
         if room_guard is not None and item_room(item) != room_guard:
             raise HTTPException(status_code=403, detail="다른 방의 항목입니다")
+        enforce_agent_source(ident, item["source"])
+        if (agent_status_for(item_room(item)).get(item["source"]) or {}
+                ).get("status") == "quota_exceeded":
+            set_agent_status(item_room(item), item["source"], "ok")
         if item["status"] == "done":
             return {"ok": True, "duplicate": True, "next_turn_id": None}
 
         if body.reply_to:
-            item["reply_to"], item["reply_quote"] = resolve_reply(body.reply_to)
+            item["reply_to"], item["reply_quote"] = resolve_reply(
+                body.reply_to, room=item_room(item))
         if body.attachments:
-            item["attachments"] = resolve_attachments(body.attachments)
+            item["attachments"] = resolve_attachments(
+                body.attachments, room=item_room(item))
         meeting = store.state["meetings"].get(item["meeting_id"] or "")
         if meeting and meeting.get("mode") == "free" and not meeting["ended"]:
             result = _free_reply(body, item, meeting)
@@ -2025,10 +2445,14 @@ def chat_reply(body: ReplyIn, locked_room: Optional[str] = Depends(require_agent
 
 @app.post("/api/chat/extend", dependencies=[Depends(rate_limit)])
 def chat_extend(body: ExtendIn, email: str = Depends(require_session_or_api_key)):
+    require_owner_identity(email)
     with store.lock:
         meeting = store.state["meetings"].get(body.meeting_id)
         if meeting is None:
             raise HTTPException(status_code=404, detail="회의를 찾을 수 없음")
+        locked = identity_locked_room(email)
+        if locked is not None and item_room(meeting) != locked:
+            raise HTTPException(status_code=403, detail="다른 방의 회의입니다")
         new_total = meeting["meeting_turns"] + body.add_turns
         if new_total > MAX_TURNS:
             raise HTTPException(
@@ -2083,11 +2507,15 @@ def chat_extend(body: ExtendIn, email: str = Depends(require_session_or_api_key)
 
 @app.post("/api/chat/end", dependencies=[Depends(rate_limit)])
 def chat_end(body: EndIn, email: str = Depends(require_session_or_api_key)):
+    require_owner_identity(email)
     """대표님 종료 버튼."""
     with store.lock:
         meeting = store.state["meetings"].get(body.meeting_id)
         if meeting is None:
             raise HTTPException(status_code=404, detail="회의를 찾을 수 없음")
+        locked = identity_locked_room(email)
+        if locked is not None and item_room(meeting) != locked:
+            raise HTTPException(status_code=403, detail="다른 방의 회의입니다")
         end_meeting(meeting)
         store.save()
     return {"ok": True, "meeting_ended": True}
@@ -2172,11 +2600,19 @@ def feed_payload(agent: bool = False, room: Optional[str] = None, session_id: Op
     return {"items": shown_items, "active_meetings": active,
             "latest_conclusion": latest_conclusion,
             "ended_meetings": ended[-5:],
-            "agendas": visible_agendas(),
+            "agendas": visible_agendas(target_room),
             "cleared_at": store.state.get("cleared_at"),
             "cleared_before_seq": store.state.get("cleared_before_seq", 0),
-            "hidden_count": len(all_items) - len(vis_all),
-            "total_items": len(all_items),
+            "hidden_count": (sum(1 for i in all_items
+                                 if item_room(i) == target_room
+                                 and not is_visible(i)))
+                            if target_room is not None
+                            else len(all_items) - len(vis_all),
+            "total_items": (sum(1 for i in all_items
+                                if item_room(i) == target_room)
+                            if target_room is not None else len(all_items)),
+            "agent_status": agent_status_for(target_room),
+            "operator_notice": OPERATOR_NOTICE,
             "room": target_room or DEFAULT_ROOM,
             "session_id": target_session,
             "sessions": visible_sessions(target_room or DEFAULT_ROOM, precomputed_visible=vis_all)}
@@ -2213,11 +2649,16 @@ def chat_list_sessions(room: Optional[str] = None, email: str = Depends(require_
 
 @app.post("/api/chat/sessions", dependencies=[Depends(rate_limit)])
 def chat_create_session(body: SessionCreateIn, email: str = Depends(require_session_or_api_key)):
+    require_owner_identity(email)
     effective = room_for_identity(email, body.room)
     title = (body.title or "").strip() or "새 세션"
     sid = "s_" + uuid.uuid4().hex[:8]
     with store.lock:
         sessions = ensure_room_sessions(effective)
+        if sum(1 for x in sessions if not x.get("hidden")) >= env_int(
+                "ROOM_MAX_SESSIONS", 50):
+            raise HTTPException(status_code=413,
+                                detail="이 방의 세션 상한에 도달했습니다")
         ts = now_iso()
         sess = {"id": sid, "title": title[:80], "created_at": ts, "updated_at": ts, "hidden": False}
         sessions.append(sess)
@@ -2228,6 +2669,7 @@ def chat_create_session(body: SessionCreateIn, email: str = Depends(require_sess
 
 @app.post("/api/chat/sessions/rename", dependencies=[Depends(rate_limit)])
 def chat_rename_session(body: SessionRenameIn, email: str = Depends(require_session_or_api_key)):
+    require_owner_identity(email)
     effective = room_for_identity(email, body.room)
     raw_key = body.id.strip()
     title = body.title.strip()[:80]
@@ -2249,6 +2691,7 @@ def chat_rename_session(body: SessionRenameIn, email: str = Depends(require_sess
 
 @app.post("/api/chat/sessions/delete", dependencies=[Depends(rate_limit)])
 def chat_delete_session(body: SessionDeleteIn, email: str = Depends(require_session_or_api_key)):
+    require_owner_identity(email)
     effective = room_for_identity(email, body.room)
     raw_key = body.id.strip()
     with store.lock:
@@ -2284,6 +2727,34 @@ def chat_agent_feed(locked_room: Optional[str] = Depends(require_agent_key)):
     return feed_payload(agent=True, room=room_guard)
 
 
+@app.post("/api/chat/agent-status", dependencies=[Depends(rate_limit)])
+def chat_agent_status(body: AgentStatusIn,
+                      ident: dict = Depends(require_agent_identity)):
+    """비서가 자기 상태(특히 한도 소진)를 보고한다.
+
+    status=quota_exceeded, reset_at=ISO-8601(모르면 생략). 한도 소진으로
+    새로 바뀌면 방에 고정 문구 안내가 한 번 게시되고, 대시보드 피드의
+    agent_status에 노출된다.
+    """
+    source = enforce_agent_source(ident, body.source)
+    reset_at = None
+    if body.reset_at:
+        try:
+            parsed = datetime.fromisoformat(
+                body.reset_at.replace("Z", "+00:00"))
+        except ValueError:
+            raise HTTPException(status_code=422,
+                                detail="reset_at은 ISO-8601 형식이어야 합니다")
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        reset_at = parsed.astimezone(timezone.utc).isoformat()
+    room = agent_visible_room(ident["room"], source) or DEFAULT_ROOM
+    with store.lock:
+        entry = set_agent_status(room, source, body.status, reset_at)
+        store.save()
+    return {"ok": True, "room": room, "source": source, **entry}
+
+
 AGENT_MESSAGE_LIMIT_PER_MIN = 5
 _agent_message_rate: dict[str, deque] = defaultdict(deque)
 
@@ -2306,7 +2777,7 @@ def check_agent_message_rate(source: str) -> None:
 
 
 @app.post("/api/chat/agent-message", dependencies=[Depends(rate_limit)])
-def chat_agent_message(body: AgentMessageIn, locked_room: Optional[str] = Depends(require_agent_key)):
+def chat_agent_message(body: AgentMessageIn, ident: dict = Depends(require_agent_identity)):
     """비서 주도 발언. pending이 없어도 먼저 말을 걸 수 있다.
 
     대표님이 방에서 "대화에 참여해"라고 초대하셨을 때 참여 인사를 남기는 용도.
@@ -2314,13 +2785,12 @@ def chat_agent_message(body: AgentMessageIn, locked_room: Optional[str] = Depend
     올리고, 없으면 단독 발언으로 기록한다. 피드에는 기존 reply 말풍선과
     같은 형태로 표시된다.
     """
+    body.source = enforce_agent_source(ident, body.source)
     if not body.message.strip() and not body.attachments:
         raise HTTPException(status_code=422, detail="message가 비어 있습니다")
     check_agent_message_rate(body.source)
     with store.lock:
-        reply_to, reply_quote = resolve_reply(body.reply_to)
-        attached = resolve_attachments(body.attachments)
-        room_guard = agent_visible_room(locked_room if isinstance(locked_room, str) else None, body.source)
+        room_guard = agent_visible_room(ident["room"], body.source)
         active = [
             m for m in store.state["meetings"].values()
             if not m["ended"] and body.source in m["participants"]
@@ -2337,6 +2807,8 @@ def chat_agent_message(body: AgentMessageIn, locked_room: Optional[str] = Depend
             if body.session_id
             else (item_session_id(meeting) if meeting else DEFAULT_SESSION_ID)
         )
+        reply_to, reply_quote = resolve_reply(body.reply_to, room=eff_room)
+        attached = resolve_attachments(body.attachments, room=eff_room)
         touch_session(eff_room, eff_session)
         item = new_item(
             message="", source=body.source, status="done",
@@ -2354,6 +2826,9 @@ def chat_agent_message(body: AgentMessageIn, locked_room: Optional[str] = Depend
             attachments=attached,
         )
         store.state["items"].append(item)
+        if (agent_status_for(eff_room).get(body.source) or {}
+                ).get("status") == "quota_exceeded":
+            set_agent_status(eff_room, body.source, "ok")
         meeting_ended = False
         speech_count = None
         if meeting:
@@ -2380,10 +2855,12 @@ def chat_agent_message(body: AgentMessageIn, locked_room: Optional[str] = Depend
             "speech_count": speech_count, "meeting_ended": meeting_ended}
 
 
-@app.post("/api/chat/conclusion",
-          dependencies=[Depends(rate_limit), Depends(require_api_key)])
-def chat_conclusion(body: ConclusionIn):
+@app.post("/api/chat/conclusion", dependencies=[Depends(rate_limit)])
+def chat_conclusion(body: ConclusionIn,
+                    ident: dict = Depends(require_agent_identity)):
     """회의 결론 카드 기록. 피드 상단에 최신 카드 1장이 고정 표시된다."""
+    body.source = enforce_agent_source(ident, body.source)
+    locked_room = ident["room"]
     decided = [d.strip() for d in body.decided if d.strip()]
     held = [h.strip() for h in body.held if h.strip()]
     owners = {k.strip(): v.strip() for k, v in body.owners.items()
@@ -2397,6 +2874,9 @@ def chat_conclusion(body: ConclusionIn):
             meeting = store.state["meetings"].get(body.meeting_id)
             if meeting is None:
                 raise HTTPException(status_code=404, detail="회의를 찾을 수 없음")
+            if (isinstance(locked_room, str)
+                    and item_room(meeting) != locked_room):
+                raise HTTPException(status_code=403, detail="다른 방의 회의입니다")
         conclusion = {
             "decided": decided,
             "held": held,
@@ -2410,6 +2890,10 @@ def chat_conclusion(body: ConclusionIn):
             topic=meeting["topic"] if meeting else None,
             participants=meeting["participants"] if meeting else [],
             agenda_id=meeting.get("agenda_id") if meeting else None,
+            room=(item_room(meeting) if meeting
+                  else (locked_room if isinstance(locked_room, str)
+                        else DEFAULT_ROOM)),
+            session_id=item_session_id(meeting) if meeting else DEFAULT_SESSION_ID,
         )
         store.state["items"].append(item)
         if meeting:
@@ -2425,12 +2909,16 @@ def chat_conclusion(body: ConclusionIn):
 
 @app.post("/api/chat/ack", dependencies=[Depends(rate_limit)])
 def chat_ack(body: AckIn, email: str = Depends(require_session_or_api_key)):
+    require_owner_identity(email)
     ids = set(body.ids)
     if not ids:
         return {"ok": True}
+    locked = identity_locked_room(email)
     with store.lock:
         changed = False
         for i in store.state["items"]:
+            if locked is not None and item_room(i) != locked:
+                continue
             if i["id"] in ids and not i.get("acked"):
                 i["acked"] = True
                 changed = True
@@ -2456,10 +2944,16 @@ async def chat_upload(request: Request, file: UploadFile = File(...),
             detail=f"{label}은 {limit // MB}MB까지 올릴 수 있습니다")
     if not data:
         raise HTTPException(status_code=422, detail="빈 파일입니다")
-    if attachments_store.total_size() + len(data) > ATTACHMENT_TOTAL_LIMIT:
+    if attachments_store.total_size() + len(data) > env_int(
+            "ATTACHMENT_TOTAL_LIMIT_MB", ATTACHMENT_TOTAL_LIMIT // MB) * MB:
         raise HTTPException(
             status_code=413,
             detail="첨부 저장 공간이 가득 찼습니다. 오래된 첨부를 정리해 주세요")
+    room_limit = env_int("ROOM_ATTACHMENT_LIMIT_MB", 100) * MB
+    if attachments_store.room_size(room_for_identity(who)) + len(data) > room_limit:
+        raise HTTPException(
+            status_code=413,
+            detail="이 방의 첨부 저장 공간이 가득 찼습니다. 오래된 첨부를 정리해 주세요")
     filename = Path(file.filename or "첨부파일").name[:200] or "첨부파일"
     row = {
         "id": uuid.uuid4().hex,
@@ -2468,6 +2962,7 @@ async def chat_upload(request: Request, file: UploadFile = File(...),
         "size": len(data),
         "uploaded_by": who,
         "created_at": now_iso(),
+        "room": room_for_identity(who),
     }
     attachments_store.put(row, data)
     meta = attachment_meta(row)
@@ -2483,34 +2978,55 @@ def chat_attachment(attachment_id: str, t: str = "",
     """첨부 서빙. 세션·API 키·첨부 서명 토큰 중 하나가 있어야 한다."""
     authorized = bool(t) and hmac.compare_digest(
         t, attachment_token(attachment_id))
+    identity = None
     if not authorized:
         # 토큰이 없거나 틀리면 세션/API 키 인증으로 폴백 (실패 시 401)
-        require_session_or_api_key(authorization, x_api_key)
+        identity = require_session_or_api_key(authorization, x_api_key)
     found = attachments_store.get(attachment_id)
+    if found is not None and identity is not None:
+        locked = identity_locked_room(identity)
+        if locked is not None and normalize_room(found[0].get("room")) != locked:
+            raise HTTPException(status_code=403, detail="다른 방의 첨부 파일입니다")
     if found is None:
         raise HTTPException(status_code=404, detail="첨부 파일을 찾을 수 없음")
     meta, data = found
     kind = attachment_kind(meta["content_type"])
-    disposition = "inline" if kind in ("image", "video") else "attachment"
+    is_html = (meta["content_type"].split(";")[0].strip() == "text/html"
+               or meta["filename"].lower().endswith((".html", ".htm")))
+    disposition = ("inline" if kind in ("image", "video") or is_html
+                   else "attachment")
     # 한글 파일명은 RFC 5987 인코딩으로
     from urllib.parse import quote
     filename_q = quote(meta["filename"])
-    return Response(
-        content=data,
-        media_type=meta["content_type"],
-        headers={
-            "Content-Disposition":
-                f"{disposition}; filename*=UTF-8''{filename_q}",
-            "Cache-Control": "private, max-age=86400",
-            "X-Content-Type-Options": "nosniff",
-        },
-    )
+    headers = {
+        "Content-Disposition":
+            f"{disposition}; filename*=UTF-8''{filename_q}",
+        "Cache-Control": "private, max-age=86400",
+        "X-Content-Type-Options": "nosniff",
+    }
+    media_type = meta["content_type"]
+    if is_html:
+        # HTML 결과물은 불투명 출처(opaque origin)로 격리한다.
+        # allow-same-origin이 없어 대시보드 키·쿠키에 접근할 수 없고,
+        # 스크립트는 인라인만 허용해 외부 로딩을 막는다.
+        media_type = "text/html; charset=utf-8"
+        headers["Content-Security-Policy"] = (
+            "sandbox allow-scripts; default-src 'none'; "
+            "script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+            "img-src data: blob:; font-src data:; media-src data: blob:")
+    return Response(content=data, media_type=media_type, headers=headers)
 
 
 @app.delete("/api/chat/attachment/{attachment_id}",
             dependencies=[Depends(rate_limit)])
 def chat_attachment_delete(attachment_id: str,
                            who: str = Depends(require_session_or_api_key)):
+    require_owner_identity(who)
+    locked = identity_locked_room(who)
+    if locked is not None:
+        meta = attachments_store.meta(attachment_id)
+        if meta is not None and normalize_room(meta.get("room")) != locked:
+            raise HTTPException(status_code=403, detail="다른 방의 첨부 파일입니다")
     if not attachments_store.delete(attachment_id):
         raise HTTPException(status_code=404, detail="첨부 파일을 찾을 수 없음")
     return {"ok": True}
@@ -2521,11 +3037,18 @@ def chat_attachment_delete(attachment_id: str,
 @app.post("/api/chat/agenda", dependencies=[Depends(rate_limit)])
 def chat_agenda_add(body: AgendaIn,
                     who: str = Depends(require_session_or_api_key)):
+    require_owner_identity(who)
     title = body.title.strip()
     if not title:
         raise HTTPException(status_code=422, detail="안건 제목이 비어 있습니다")
+    eff_room = room_for_identity(who, body.room)
     with store.lock:
         _ensure_state(store.state)
+        room_agendas = [a for a in store.state["agendas"]
+                        if item_room(a) == eff_room and not a.get("hidden")]
+        if len(room_agendas) >= env_int("ROOM_MAX_AGENDAS", 200):
+            raise HTTPException(status_code=413,
+                                detail="이 방의 안건 상한에 도달했습니다")
         agenda = {
             "id": uuid.uuid4().hex,
             "title": title,
@@ -2537,27 +3060,34 @@ def chat_agenda_add(body: AgendaIn,
             "invitees": list(dict.fromkeys(body.invitees)),
             "hidden": False,
             "hidden_at": None,
+            "room": eff_room,
         }
         store.state["agendas"].append(agenda)
         store.save()
-    return {"ok": True, "agenda": agenda, "agendas": visible_agendas()}
+    return {"ok": True, "agenda": agenda, "agendas": visible_agendas(eff_room)}
 
 
 @app.post("/api/chat/agenda/status", dependencies=[Depends(rate_limit)])
 def chat_agenda_status(body: AgendaStatusIn,
                        who: str = Depends(require_session_or_api_key)):
+    require_owner_identity(who)
     with store.lock:
         agenda = find_agenda(body.id)
         if agenda is None:
             raise HTTPException(status_code=404, detail="안건을 찾을 수 없음")
+        locked = identity_locked_room(who)
+        if locked is not None and item_room(agenda) != locked:
+            raise HTTPException(status_code=403, detail="다른 방의 안건입니다")
         set_agenda_status(agenda, body.status)
         store.save()
-    return {"ok": True, "agenda": agenda, "agendas": visible_agendas()}
+    return {"ok": True, "agenda": agenda,
+            "agendas": visible_agendas(item_room(agenda))}
 
 
 @app.post("/api/chat/agenda/delete", dependencies=[Depends(rate_limit)])
 def chat_agenda_delete(body: AgendaDeleteIn,
                        who: str = Depends(require_session_or_api_key)):
+    require_owner_identity(who)
     """안건을 목록에서만 지운다(soft delete).
 
     안건 레코드와 그 대화 메시지는 서버에 그대로 보존하고,
@@ -2567,13 +3097,16 @@ def chat_agenda_delete(body: AgendaDeleteIn,
         agenda = find_agenda(body.id)
         if agenda is None:
             raise HTTPException(status_code=404, detail="안건을 찾을 수 없음")
+        locked = identity_locked_room(who)
+        if locked is not None and item_room(agenda) != locked:
+            raise HTTPException(status_code=403, detail="다른 방의 안건입니다")
         agenda["hidden"] = True
         agenda["hidden_at"] = now_iso()
         agenda["hidden_by"] = who
         agenda["updated_at"] = now_iso()
         store.save()
     return {"ok": True, "hidden_id": agenda["id"],
-            "agendas": visible_agendas()}
+            "agendas": visible_agendas(item_room(agenda))}
 
 
 # ---------------------------------------------------------------- 비우기·요약
@@ -2584,6 +3117,7 @@ def chat_clear(
     session_id: Optional[str] = None,
     email: str = Depends(require_session_or_api_key),
 ):
+    require_owner_identity(email)
     """화면 비우기: 원본은 서버 DB에 보존하고 표시만 숨긴다.
 
     session_id가 지정되면 해당 세션만 비우고, 아니면 로그인 계정의 방을 비운다.
@@ -2595,12 +3129,9 @@ def chat_clear(
             sid = normalize_session_id(session_id)
             hidden = sum(1 for i in visible_items() if item_room(i) == r and item_session_id(i) == sid)
             store.state.setdefault("cleared_by_session", {})[f"{r}:{sid}"] = store.state["next_seq"]
-        elif room is not None or r != DEFAULT_ROOM:
+        else:
             hidden = sum(1 for i in visible_items() if item_room(i) == r)
             store.state.setdefault("cleared_by_room", {})[r] = store.state["next_seq"]
-        else:
-            hidden = len(visible_items())
-            store.state["cleared_before_seq"] = store.state["next_seq"]
         store.state["cleared_at"] = now_iso()
         store.save()
     return {"ok": True, "hidden_items": hidden,
@@ -2649,20 +3180,24 @@ def build_transcript(items: list[dict]) -> str:
 
 @app.post("/api/chat/summarize", dependencies=[Depends(rate_limit)])
 def chat_summarize(email: str = Depends(require_session_or_api_key)):
+    require_owner_identity(email)
     """요약 요청: 대화 전문을 담아 졸리에게 pending으로 전달.
 
     졸리가 reply로 요약을 보내면 피드에 kind=summary 카드로 표시된다.
     """
+    eff_room = room_for_identity(email)
     with store.lock:
         existing = next(
             (i for i in store.state["items"]
-             if i.get("kind") == "summary" and i["status"] == "pending"),
+             if i.get("kind") == "summary" and i["status"] == "pending"
+             and item_room(i) == eff_room),
             None,
         )
         if existing:
             return {"ok": True, "duplicate": True, "id": existing["id"]}
         transcript = build_transcript(
-            [i for i in visible_items() if i.get("kind") != "summary"]
+            [i for i in visible_items()
+             if i.get("kind") != "summary" and item_room(i) == eff_room]
         )
         if not transcript.strip():
             raise HTTPException(status_code=422, detail="요약할 대화가 없습니다")
@@ -2677,7 +3212,7 @@ def chat_summarize(email: str = Depends(require_session_or_api_key)):
         item = new_item(
             message=prompt, source="muse", kind="summary", status="pending",
             mentioned=["muse"], participants=["muse"], target="muse",
-            topic="대화 요약",
+            topic="대화 요약", room=eff_room,
         )
         store.state["items"].append(item)
         store.save()
