@@ -1188,6 +1188,11 @@ class EndIn(BaseModel):
     meeting_id: str
 
 
+class CancelIn(BaseModel):
+    ids: Optional[list[str]] = None
+    session_id: Optional[str] = None
+
+
 class ClaimIn(BaseModel):
     # meeting_id 또는 item_id 중 하나로 회의 특정
     meeting_id: Optional[str] = None
@@ -2519,6 +2524,43 @@ def chat_end(body: EndIn, email: str = Depends(require_session_or_api_key)):
         end_meeting(meeting)
         store.save()
     return {"ok": True, "meeting_ended": True}
+
+
+@app.post("/api/chat/cancel", dependencies=[Depends(rate_limit)])
+def chat_cancel(body: CancelIn, email: str = Depends(require_session_or_api_key)):
+    """대표님 즉시 중지 버튼: 무한 대기 중인 pending 지시를 즉시 취소(패스) 처리."""
+    require_owner_identity(email)
+    locked = identity_locked_room(email)
+    target_ids = set(body.ids or [])
+    target_session = normalize_session_id(body.session_id) if body.session_id else None
+    cancelled_ids: list[str] = []
+    with store.lock:
+        for item in store.state["items"]:
+            if item.get("status") != "pending":
+                continue
+            if locked is not None and item_room(item) != locked:
+                continue
+            if target_ids:
+                if item.get("id") not in target_ids:
+                    continue
+            elif target_session is not None and item_session_id(item) != target_session:
+                continue
+            item["status"] = "done"
+            item["passed"] = True
+            item["cancelled"] = True
+            item["replied_at"] = now_iso()
+            cancelled_ids.append(item["id"])
+            mid = item.get("meeting_id")
+            if mid and mid in store.state["meetings"]:
+                m = store.state["meetings"][mid]
+                src = item.get("source")
+                if isinstance(m.get("claim_queue"), list) and src in m["claim_queue"]:
+                    m["claim_queue"] = [x for x in m["claim_queue"] if x != src]
+                if isinstance(m.get("mentioned"), list) and src in m["mentioned"]:
+                    m["mentioned"] = [x for x in m["mentioned"] if x != src]
+        if cancelled_ids:
+            store.save()
+    return {"ok": True, "cancelled": len(cancelled_ids), "ids": cancelled_ids}
 
 
 def feed_payload(agent: bool = False, room: Optional[str] = None, session_id: Optional[str] = None) -> dict:
