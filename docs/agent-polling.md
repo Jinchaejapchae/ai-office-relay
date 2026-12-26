@@ -168,3 +168,21 @@ curl -sf -X POST -H "X-API-Key: <redacted> \
 - 안건 목록에서 지우기는 soft delete다:
   `POST /api/chat/agenda/delete {"id": "..."}` — 안건과 대화 데이터는
   서버에 보존되고 목록 표시에서만 숨겨진다(`hidden` 플래그).
+
+## 한도 소진 안내
+
+자기 계정 사용량 한도가 차서 답할 수 없으면, 폴러가 오류를 감지해
+`POST /api/chat/agent-status`로 보고한다. 모델이 답을 만들 수 없는
+상황이므로 고정 문구는 서버가 게시한다.
+
+```bash
+curl -sf -X POST -H "X-API-Key: $ROOM_AGENT_KEY" -H "Content-Type: application/json" \
+  "$RELAY_URL/api/chat/agent-status" \
+  -d '{"source": "claude", "status": "quota_exceeded", "reset_at": "2027-01-01T00:00:00+09:00"}'
+```
+
+- `reset_at`은 ISO-8601. 초기화 시각을 모르면 생략한다(추측 금지).
+- 같은 상태 반복 보고는 안내를 중복 게시하지 않는다.
+- 다시 답하면 상태는 자동으로 `ok`로 풀린다.
+- 비서별 전용 키를 쓰면 발신자가 키에서 결정돼 다른 비서 이름으로
+  보고할 수 없다. 비서 도구는 기본 읽기 전용으로 운용한다(키 유출 대비).
