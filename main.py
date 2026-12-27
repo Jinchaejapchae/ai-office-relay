@@ -22,6 +22,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
@@ -29,13 +30,14 @@ import secrets
 import threading
 import time
 import uuid
+import zipfile
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal, Optional, Union
 
 import httpx
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -3537,3 +3539,101 @@ def set_room_policy(body: RoomPolicyIn, email: str = Depends(require_session_or_
         }
         store.save()
     return {"ok": True, "room": eff_room, "local_exec": body.local_exec}
+
+
+# ---------------------------------------------------------------- 맥 네이티브 앱 OTA 배포 (Oracle 호스팅)
+
+MAC_RELEASE_MAX_BYTES = 60 * 1024 * 1024
+
+
+def _app_release_dir() -> Path:
+    custom = env("APP_RELEASE_DIR")
+    if custom:
+        return Path(custom)
+    base = getattr(store, "path", None)
+    if base:
+        return Path(base).resolve().parent / "app-releases"
+    return Path("/tmp/ai-office-releases")
+
+
+def _read_mac_release_meta() -> Optional[dict]:
+    meta_path = _app_release_dir() / "mac-latest.json"
+    zip_path = _app_release_dir() / "mac-latest.zip"
+    if not meta_path.is_file() or not zip_path.is_file():
+        return None
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("version") and data.get("sha256"):
+            return data
+    except Exception:
+        return None
+    return None
+
+
+@app.post("/api/admin/app-release/mac", dependencies=[Depends(rate_limit), Depends(require_admin)])
+async def admin_upload_mac_release(
+    file: UploadFile = File(...),
+    version: str = Form(...),
+    notes: str = Form(default=""),
+):
+    ver = version.strip()
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,40}", ver):
+        raise HTTPException(status_code=422, detail="버전 형식 오류 (영문·숫자·._- 최대 40자)")
+    raw = await file.read()
+    if not raw or len(raw) > MAC_RELEASE_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="앱 파일 크기가 비어 있거나 60MB를 초과했습니다")
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+            names = zf.namelist()
+    except zipfile.BadZipFile:
+        raise HTTPException(status_code=422, detail="올바른 zip 파일이 아닙니다")
+    if not any(n.endswith(".app/Contents/Info.plist") for n in names):
+        raise HTTPException(status_code=422, detail="zip 안에 .app/Contents/Info.plist가 없습니다")
+
+    sha256 = hashlib.sha256(raw).hexdigest()
+    rel_dir = _app_release_dir()
+    rel_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = rel_dir / "mac-latest.zip"
+    tmp_zip = rel_dir / f".mac-latest.{uuid.uuid4().hex}.zip.tmp"
+    tmp_zip.write_bytes(raw)
+    os.replace(tmp_zip, zip_path)
+
+    meta = {
+        "version": ver,
+        "notes": notes.strip()[:400],
+        "sha256": sha256,
+        "size": len(raw),
+        "filename": "AI-Office-Mac.zip",
+        "updated_at": now_iso(),
+    }
+    meta_path = rel_dir / "mac-latest.json"
+    tmp_meta = rel_dir / f".mac-latest.{uuid.uuid4().hex}.json.tmp"
+    tmp_meta.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp_meta, meta_path)
+    return {"ok": True, **meta, "download_path": "/api/app/mac/download"}
+
+
+@app.get("/api/app/mac/latest", dependencies=[Depends(rate_limit)])
+def get_latest_mac_release(_email: str = Depends(require_session_or_api_key)):
+    meta = _read_mac_release_meta()
+    if not meta:
+        return {"available": False}
+    return {"available": True, **meta, "download_path": "/api/app/mac/download"}
+
+
+@app.get("/api/app/mac/download", dependencies=[Depends(rate_limit)])
+def download_latest_mac_release(_email: str = Depends(require_session_or_api_key)):
+    meta = _read_mac_release_meta()
+    zip_path = _app_release_dir() / "mac-latest.zip"
+    if not meta or not zip_path.is_file():
+        raise HTTPException(status_code=404, detail="등록된 맥 앱 최신판이 없습니다")
+    return Response(
+        content=zip_path.read_bytes(),
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": 'attachment; filename="AI-Office-Mac.zip"',
+            "Cache-Control": "no-store",
+            "X-App-Version": str(meta["version"]),
+            "X-App-SHA256": str(meta["sha256"]),
+        },
+    )
