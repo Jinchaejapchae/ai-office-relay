@@ -1114,6 +1114,27 @@ def require_session_or_api_key(
     return require_session(authorization)
 
 
+def require_admin(
+    authorization: str = Header(default=""),
+    x_api_key: str = Header(default=""),
+) -> str:
+    """관리자 인증: 공유 관리자 키(RELAY_SHARED_KEY) 또는 대표 관리자 구글 세션만 허용."""
+    if x_api_key:
+        ident = key_identity(x_api_key)
+        if ident is None:
+            raise HTTPException(status_code=401, detail="API 키 인증 실패")
+        if ident["role"] != "admin":
+            raise HTTPException(status_code=403, detail="관리자만 방을 관리할 수 있습니다")
+        return "agent"
+    if authorization.startswith("Bearer "):
+        email = require_session(authorization)
+        if identity_locked_room(email) is not None:
+            raise HTTPException(status_code=403, detail="관리자만 방을 관리할 수 있습니다")
+        return email
+    raise HTTPException(status_code=401, detail="관리자 인증이 필요합니다")
+
+
+
 async def verify_google_token(id_token: str) -> dict:
     """Google tokeninfo 엔드포인트로 ID 토큰 검증. 테스트에서 monkeypatch 대상."""
     async with httpx.AsyncClient(timeout=10) as client:
@@ -1228,7 +1249,7 @@ class AgentMessageIn(BaseModel):
 
 
 class RoomCreateIn(BaseModel):
-    room: str = Field(min_length=1, max_length=32)
+    room: str = Field(default="", max_length=32)
     owner_email: Optional[str] = Field(default=None, max_length=200)
 
 
@@ -1754,18 +1775,32 @@ OPERATOR_NOTICE = (
 
 
 @app.post("/api/admin/rooms", dependencies=[Depends(rate_limit),
-                                         Depends(require_api_key)])
+                                         Depends(require_admin)])
 def admin_create_room(body: RoomCreateIn):
-    room = normalize_room(body.room)
-    if room != body.room.strip().lower() or room == DEFAULT_ROOM:
+    owner = (body.owner_email or "").strip().lower() or None
+    if owner and ("@" not in owner or "." not in owner.split("@", 1)[1]):
+        raise HTTPException(status_code=422, detail="owner_email 형식 오류")
+    raw_room = (body.room or "").strip().lower()
+    if not raw_room:
+        if not owner:
+            raise HTTPException(status_code=422,
+                                detail="방 이름 또는 초대할 이메일을 입력해 주세요")
+        local = owner.split("@", 1)[0]
+        raw_room = re.sub(r"[^a-z0-9_-]+", "-", local).strip("-_")[:32]
+    room = normalize_room(raw_room)
+    if not raw_room or room != raw_room or room == DEFAULT_ROOM:
         raise HTTPException(status_code=422,
                             detail="방 이름은 영문 소문자·숫자·-·_ 만 가능합니다")
-    owner = (body.owner_email or "").strip().lower() or None
-    if owner and "@" not in owner:
-        raise HTTPException(status_code=422, detail="owner_email 형식 오류")
     with store.lock:
         if room in dynamic_rooms() or room in room_api_keys():
             raise HTTPException(status_code=409, detail="이미 있는 방입니다")
+        if owner:
+            for existing_room, existing_info in dynamic_rooms().items():
+                if ((existing_info or {}).get("owner_email") or "").strip().lower() == owner:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"이미 초대된 이메일입니다 (방: {existing_room})",
+                    )
         legacy_key = secrets.token_urlsafe(32)
         owner_key = secrets.token_urlsafe(32)
         agent_key = secrets.token_urlsafe(32)
@@ -1790,7 +1825,7 @@ def admin_create_room(body: RoomCreateIn):
 
 
 @app.get("/api/admin/rooms", dependencies=[Depends(rate_limit),
-                                        Depends(require_api_key)])
+                                        Depends(require_admin)])
 def admin_list_rooms():
     rooms = [{"room": DEFAULT_ROOM, "kind": "default", "owner_email": None}]
     rooms += [{"room": r, "kind": "env", "owner_email": None}
