@@ -208,6 +208,8 @@ def _ensure_state(state: dict) -> dict:
     state.setdefault("sessions_by_room", {})
     if not isinstance(state.get("push_subs"), list):
         state["push_subs"] = []
+    if not isinstance(state.get("room_policies"), dict):
+        state["room_policies"] = {}
     state.setdefault("cleared_by_session", {})
     state.setdefault("cleared_before_seq", 0)
     state.setdefault("cleared_at", None)
@@ -2181,7 +2183,7 @@ def chat_pending(
     source = enforce_agent_source(ident, source)
     target_room = agent_visible_room(ident["room"], source)
     items = [
-        i
+        {**i, "local_exec": room_local_exec_policy(item_room(i))}
         for i in store.state["items"]
         if i["source"] == source and i["status"] == "pending"
         and (target_room is None or item_room(i) == target_room)
@@ -2666,6 +2668,7 @@ def feed_payload(agent: bool = False, room: Optional[str] = None, session_id: Op
             "agent_status": agent_status_for(target_room),
             "operator_notice": OPERATOR_NOTICE,
             "room": target_room or DEFAULT_ROOM,
+            "local_exec": room_local_exec_policy(target_room or DEFAULT_ROOM),
             "session_id": target_session,
             "sessions": visible_sessions(target_room or DEFAULT_ROOM, precomputed_visible=vis_all)}
 
@@ -2991,6 +2994,7 @@ def chat_ack(body: AckIn, email: str = Depends(require_session_or_api_key)):
 
 @app.post("/api/chat/upload", dependencies=[Depends(rate_limit)])
 async def chat_upload(request: Request, file: UploadFile = File(...),
+                      room: Optional[str] = None,
                       who: str = Depends(require_session_or_api_key)):
     """파일 업로드. 원본은 Neon attachments 테이블에 영구 저장한다."""
     content_type = (file.content_type or "application/octet-stream").lower()
@@ -3009,8 +3013,9 @@ async def chat_upload(request: Request, file: UploadFile = File(...),
         raise HTTPException(
             status_code=413,
             detail="첨부 저장 공간이 가득 찼습니다. 오래된 첨부를 정리해 주세요")
+    eff_room = room_for_identity(who, room)
     room_limit = env_int("ROOM_ATTACHMENT_LIMIT_MB", 100) * MB
-    if attachments_store.room_size(room_for_identity(who)) + len(data) > room_limit:
+    if attachments_store.room_size(eff_room) + len(data) > room_limit:
         raise HTTPException(
             status_code=413,
             detail="이 방의 첨부 저장 공간이 가득 찼습니다. 오래된 첨부를 정리해 주세요")
@@ -3022,7 +3027,7 @@ async def chat_upload(request: Request, file: UploadFile = File(...),
         "size": len(data),
         "uploaded_by": who,
         "created_at": now_iso(),
-        "room": room_for_identity(who),
+        "room": eff_room,
     }
     attachments_store.put(row, data)
     meta = attachment_meta(row)
@@ -3452,3 +3457,48 @@ def push_unsubscribe(body: PushUnsubscribeIn, email: str = Depends(require_sessi
         if removed:
             store.save(notify=False)
     return {"ok": True, "removed": removed}
+
+
+# ---------------------------------------------------------------------------
+# Per-room local execution permission policy (approve | allow | off)
+# ---------------------------------------------------------------------------
+
+
+VALID_LOCAL_EXEC_MODES = ("off", "approve", "allow")
+
+
+class RoomPolicyIn(BaseModel):
+    local_exec: Literal["off", "approve", "allow"] = "approve"
+    room: Optional[str] = None
+
+
+def room_local_exec_policy(room: Optional[str]) -> str:
+    norm = normalize_room(room)
+    policies = store.state.get("room_policies")
+    if isinstance(policies, dict):
+        rec = policies.get(norm)
+        if isinstance(rec, dict):
+            mode = str(rec.get("local_exec") or "").strip().lower()
+            if mode in VALID_LOCAL_EXEC_MODES:
+                return mode
+    return "approve"
+
+
+@app.get("/api/chat/room-policy", dependencies=[Depends(rate_limit)])
+def get_room_policy(room: Optional[str] = None, email: str = Depends(require_session_or_api_key)):
+    eff_room = room_for_identity(email, room)
+    return {"ok": True, "room": eff_room, "local_exec": room_local_exec_policy(eff_room)}
+
+
+@app.post("/api/chat/room-policy", dependencies=[Depends(rate_limit)])
+def set_room_policy(body: RoomPolicyIn, email: str = Depends(require_session_or_api_key)):
+    require_owner_identity(email)
+    eff_room = room_for_identity(email, body.room)
+    with store.lock:
+        _ensure_state(store.state)
+        store.state["room_policies"][eff_room] = {
+            "local_exec": body.local_exec,
+            "updated_at": now_iso(),
+        }
+        store.save()
+    return {"ok": True, "room": eff_room, "local_exec": body.local_exec}
