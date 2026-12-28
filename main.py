@@ -2214,6 +2214,59 @@ def recent_context(limit: int = CONTEXT_LIMIT, agenda_id=None, room: Optional[st
     return messages[-limit:]
 
 
+def session_attachments(room: Optional[str] = None, session_id: Optional[str] = None, limit: int = 30) -> list[dict]:
+    """해당 방·세션에 업로드된 모든 첨부파일 목록(최신순 최대 limit건, 중복 제거).
+
+    CONTEXT_LIMIT(20개 메시지)을 넘어간 과거 사진·파일도 세션 동안 계속 비서가 찾아볼 수 있게 한다.
+    """
+    target_room = normalize_room(room) if room is not None else None
+    target_session = normalize_session_id(session_id) if session_id is not None else None
+    seen: set[str] = set()
+    out: list[dict] = []
+    for i in visible_items():
+        if target_room is not None and item_room(i) != target_room:
+            continue
+        if target_session is not None and item_session_id(i) != target_session:
+            continue
+        atts = i.get("attachments") or []
+        if not isinstance(atts, list):
+            continue
+        for att in atts:
+            if not isinstance(att, dict):
+                continue
+            aid = str(att.get("id") or "").strip()
+            if not aid or aid in seen:
+                continue
+            seen.add(aid)
+            out.append({
+                "id": aid,
+                "filename": att.get("filename") or "attachment",
+                "content_type": att.get("content_type") or "application/octet-stream",
+                "kind": att.get("kind") or "file",
+                "size": att.get("size") or 0,
+                "url": f"/api/chat/attachment/{aid}",
+                "source": i.get("source") or "web",
+                "created_at": i.get("replied_at") or i.get("created_at") or "",
+            })
+    return out[-limit:]
+
+
+@app.get("/api/chat/session-attachments", dependencies=[Depends(rate_limit)])
+def chat_session_attachments(
+    room: Optional[str] = None,
+    session_id: Optional[str] = None,
+    email: str = Depends(require_session_or_api_key),
+):
+    eff_room = room_for_identity(email, room)
+    eff_session = normalize_session_id(session_id) if session_id else DEFAULT_SESSION_ID
+    return {
+        "ok": True,
+        "room": eff_room,
+        "session_id": eff_session,
+        "attachments": session_attachments(room=eff_room, session_id=eff_session),
+    }
+
+
 @app.get("/api/chat/pending", dependencies=[Depends(rate_limit)])
 def chat_pending(
     source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori", "antigravity"],
@@ -2230,10 +2283,12 @@ def chat_pending(
     # 지목받은 항목 우선
     items.sort(key=lambda i: 0 if source in i.get("mentioned", []) else 1)
     eff_room = item_room(items[0]) if items else (target_room or DEFAULT_ROOM)
+    eff_session = item_session_id(items[0]) if items else DEFAULT_SESSION_ID
     return {"items": items, "context": recent_context(
         agenda_id=items[0].get("agenda_id") if items else None,
         room=eff_room,
         session_id=item_session_id(items[0]) if items else None),
+        "session_attachments": session_attachments(room=eff_room, session_id=eff_session),
         "sessions": visible_sessions(eff_room)}
 
 
