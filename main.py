@@ -21,6 +21,7 @@
 import asyncio
 import base64
 import contextlib
+import difflib
 import hashlib
 import hmac
 import io
@@ -114,29 +115,55 @@ def find_mentions(text: str) -> list[str]:
     return found
 
 
+_APPROVAL_WAIT_MARKERS = (
+    "로컬 작업 승인 대기",
+    "승인 · 바로 실행",
+    "권한 승인이 필요합니다",
+    "진행해도 괜찮을지",
+)
+
+
+def _is_waiting_for_user_approval(text: str) -> bool:
+    body = text or ""
+    return any(m in body for m in _APPROVAL_WAIT_MARKERS)
+
+
 def _normalize_reply_text(text: str) -> str:
     cleaned = re.sub(r"[\W_]+", "", (text or "").lower())
     return cleaned
 
 
 def is_repeated_reply(source: str, reply_text: str, exclude_id: str, room: Optional[str] = None) -> bool:
-    """Return True if `source` already gave the same substantive reply recently in the same room."""
+    """Return True if `source` already gave the same or near-duplicate substantive reply recently."""
     norm = _normalize_reply_text(reply_text)
     if len(norm) < 6:
         return False
+    cur_approval = _is_waiting_for_user_approval(reply_text)
     target_room = normalize_room(room) if room is not None else None
     recent = store.state["items"][-60:]
-    for prev in recent:
+    seen_user_msg = False
+    for prev in reversed(recent):
         if prev.get("id") == exclude_id:
             continue
         if target_room is not None and item_room(prev) != target_room:
+            continue
+        if prev.get("source") == "web":
+            seen_user_msg = True
             continue
         if prev.get("source") != source or prev.get("status") != "done" or prev.get("passed"):
             continue
         if prev.get("kind") not in (None, "chat"):
             continue
-        if _normalize_reply_text(prev.get("reply") or "") == norm:
+        prev_reply = prev.get("reply") or ""
+        prev_norm = _normalize_reply_text(prev_reply)
+        if prev_norm == norm:
             return True
+        if not seen_user_msg:
+            if cur_approval and _is_waiting_for_user_approval(prev_reply):
+                return True
+            if len(norm) >= 24 and len(prev_norm) >= 24:
+                if difflib.SequenceMatcher(None, prev_norm[:500], norm[:500]).ratio() >= 0.78:
+                    return True
     return False
 
 
@@ -2029,6 +2056,9 @@ def chat_send(body: SendIn, email: str = Depends(require_session_or_api_key)):
             meeting["last_speaker"] = None  # 대표님 개입 후 연속 발언 제한 해제
             meeting["passes"] = []
             meeting["mentioned"] = mentioned
+            meeting["delegation_cycles"] = 0
+            meeting["delegated_by"] = None
+            meeting["delegated_targets"] = []
             meeting["last_activity"] = time.time()
             if body.mention_only:
                 meeting["mention_only"] = True
@@ -2108,6 +2138,7 @@ def chat_send(body: SendIn, email: str = Depends(require_session_or_api_key)):
             "room": eff_room,
             "session_id": normalize_session_id(body.session_id),
             "mention_only": bool(body.mention_only),
+            "delegation_cycles": 0,
             "seq": store.state["next_seq"],
         }
         touch_session(meeting["room"], meeting["session_id"], first_message=message)
@@ -2455,11 +2486,18 @@ def _free_reply(body: ReplyIn, item: dict, meeting: dict) -> dict:
         if source in mentioned:
             mentioned.remove(source)
         meeting["mentioned"] = list(mentioned)
+        repeated = is_repeated_reply(source, body.reply or "", item["id"], room=item_room(item))
         delegated: list[str] = []
-        if source == "muse":
-            # Lead (Muse) can delegate to specific agents via @mention (or @전체)
-            delegated = [a for a in find_mentions(body.reply) if a != "muse"]
+        if repeated:
+            meeting["delegated_by"] = None
+            meeting["delegated_targets"] = []
+        elif source == "muse":
+            # Lead (Muse) can delegate at most ONCE per user turn to prevent Muse <-> worker ping-pong loops.
+            cycles = int(meeting.get("delegation_cycles") or 0)
+            if cycles < 1:
+                delegated = [a for a in find_mentions(body.reply) if a != "muse"]
             if delegated:
+                meeting["delegation_cycles"] = cycles + 1
                 for a in delegated:
                     if a not in meeting["participants"]:
                         meeting["participants"].append(a)
@@ -2476,7 +2514,8 @@ def _free_reply(body: ReplyIn, item: dict, meeting: dict) -> dict:
                 meeting["delegated_by"] = None
                 meeting["delegated_targets"] = []
         elif meeting.get("delegated_by") == "muse":
-            # When all workers delegated by Muse finish reporting, wake Muse ONCE to summarize
+            # When all workers delegated by Muse finish reporting, wake Muse ONCE to summarize —
+            # unless the worker is already waiting for direct user approval (approval card/buttons shown).
             targets = list(meeting.get("delegated_targets") or [])
             still_pending = any(
                 i["meeting_id"] == meeting["meeting_id"]
@@ -2487,17 +2526,19 @@ def _free_reply(body: ReplyIn, item: dict, meeting: dict) -> dict:
             if not still_pending:
                 meeting["delegated_by"] = None
                 meeting["delegated_targets"] = []
-                if "muse" not in meeting["participants"]:
-                    meeting["participants"].append("muse")
-                meeting["mentioned"] = list(dict.fromkeys(list(meeting["mentioned"]) + ["muse"]))
-                queue_mentioned(
-                    meeting,
-                    ["muse"],
-                    f"담당 비서({NAMES.get(source, source)}) 보고 완료: {body.reply}\n"
-                    "위 보고를 정리해 대표님께 간결하게 보고하거나, 결정이 필요한 사항을 물어봐 주세요.",
-                )
+                if not _is_waiting_for_user_approval(body.reply or ""):
+                    if "muse" not in meeting["participants"]:
+                        meeting["participants"].append("muse")
+                    meeting["mentioned"] = list(dict.fromkeys(list(meeting["mentioned"]) + ["muse"]))
+                    queue_mentioned(
+                        meeting,
+                        ["muse"],
+                        f"담당 비서({NAMES.get(source, source)}) 보고 완료: {body.reply}\n"
+                        "위 보고를 정리해 대표님께 간결하게 보고하거나, 결정이 필요한 사항을 물어봐 주세요. "
+                        "불필요하게 @비서 이름을 다시 붙이지 마세요.",
+                    )
         return {"ok": True, "passed": False, "duplicate": False,
-                "repeated_reply": False, "ask_user": False,
+                "repeated_reply": repeated, "ask_user": False,
                 "speech_count": meeting["speech_count"],
                 "claim_queue": list(queue), "mentioned": list(meeting["mentioned"]),
                 "delegated": delegated,

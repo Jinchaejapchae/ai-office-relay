@@ -1434,3 +1434,119 @@ def test_lead_delegation_muse_hands_off_and_summarizes_once(session_headers):
     assert r_m2.status_code == 200
     for agent in ("muse", "gemini", "claude", "antigravity"):
         assert pending(agent) == []
+
+
+def test_delegation_approval_wait_does_not_wake_muse_and_caps_ping_pong(session_headers):
+    # 1. User asks about YouTube agent -> Muse answers and mentions @안티그래비티
+    r0 = client.post(
+        "/api/chat/send",
+        headers=session_headers,
+        json={
+            "message": "유튜브 가져올 수 있는 에이전트가 누구야?",
+            "participants": ["muse", "gemini", "claude", "antigravity"],
+            "mode": "free",
+            "mention_only": True,
+        },
+    )
+    assert r0.status_code == 200
+    mid = r0.json()["meeting_id"]
+    m_id = pending("muse")[0]["id"]
+    r_m = client.post(
+        "/api/chat/reply",
+        headers=API,
+        json={"id": m_id, "reply": "유튜브 다운로드는 @안티그래비티 가 담당합니다."},
+    )
+    assert r_m.status_code == 200
+    assert r_m.json()["delegated"] == ["antigravity"]
+
+    # 2. Antigravity posts a local approval wait card -> MUST NOT wake Muse back up!
+    a_id = pending("antigravity")[0]["id"]
+    r_a = client.post(
+        "/api/chat/reply",
+        headers=API,
+        json={
+            "id": a_id,
+            "reply": "요청하신 작업을 실행하려면 승인이 필요합니다.\n⚡ **로컬 작업 승인 대기**\n승인 · 바로 실행 버튼을 눌러 주세요.",
+        },
+    )
+    assert r_a.status_code == 200
+    for agent in ("muse", "gemini", "claude", "antigravity"):
+        assert pending(agent) == []
+
+    # 3. New user turn resets delegation cycle cap -> Muse delegates once -> worker replies ->
+    #    Muse wakes to summarize and accidentally includes @안티그래비티 again -> MUST NOT re-delegate!
+    r1 = client.post(
+        "/api/chat/send",
+        headers=session_headers,
+        json={"message": "리포트 작성해줘", "meeting_id": mid, "mention_only": True},
+    )
+    assert r1.status_code == 200
+    m2_id = pending("muse")[0]["id"]
+    r_m2 = client.post(
+        "/api/chat/reply",
+        headers=API,
+        json={"id": m2_id, "reply": "@안티그래비티 리포트 초안 작성해줘"},
+    )
+    assert r_m2.status_code == 200
+    assert r_m2.json()["delegated"] == ["antigravity"]
+
+    a2_id = pending("antigravity")[0]["id"]
+    r_a2 = client.post(
+        "/api/chat/reply",
+        headers=API,
+        json={"id": a2_id, "reply": "리포트 초안 작성을 완료했습니다."},
+    )
+    assert r_a2.status_code == 200
+    assert len(pending("muse")) == 1
+
+    # Muse accidentally includes @안티그래비티 in her summary -> capped at 1 cycle per user turn!
+    m3_id = pending("muse")[0]["id"]
+    r_m3 = client.post(
+        "/api/chat/reply",
+        headers=API,
+        json={"id": m3_id, "reply": "대표님, @안티그래비티 가 리포트 초안을 마쳤습니다. 확인해 주세요!"},
+    )
+    assert r_m3.status_code == 200
+    assert r_m3.json()["delegated"] == []
+    for agent in ("muse", "gemini", "claude", "antigravity"):
+        assert pending(agent) == []
+
+
+def test_is_repeated_reply_catches_paraphrased_and_duplicate_approval_cards(session_headers):
+    r0 = client.post(
+        "/api/chat/send",
+        headers=session_headers,
+        json={
+            "message": "@안티그래비티 유튜브 다운로드 확인해줘",
+            "participants": ["muse", "antigravity"],
+            "mode": "free",
+            "mention_only": True,
+        },
+    )
+    assert r0.status_code == 200
+    a_id = pending("antigravity")[0]["id"]
+    r_a = client.post(
+        "/api/chat/reply",
+        headers=API,
+        json={
+            "id": a_id,
+            "reply": "요청하신 작업을 전용 격리 작업 폴더에서 바로 실행하려면 아래 권한 승인이 필요합니다. ⚡ **로컬 작업 승인 대기**",
+        },
+    )
+    assert r_a.status_code == 200
+    assert r_a.json()["repeated_reply"] is False
+
+    # Near-duplicate / second approval card in the same user turn is caught immediately
+    assert main.is_repeated_reply(
+        "antigravity",
+        "다른 문구가 조금 섞여도 ⚡ **로컬 작업 승인 대기** 카드는 같은 턴에서 중복으로 판정됩니다.",
+        exclude_id="other-id",
+        room="lee",
+    ) is True
+    assert main.is_repeated_reply(
+        "antigravity",
+        "요청하신 작업을 전용 격리 작업 폴더에서 바로 실행하려면 아래 권한 승인이 필요합니다!!",
+        exclude_id="other-id",
+        room="lee",
+    ) is True
+
