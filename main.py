@@ -20,6 +20,7 @@
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import hmac
 import io
@@ -27,6 +28,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import threading
 import time
 import uuid
@@ -277,13 +279,72 @@ class FileStore:
         self.path = Path(path)
         self.lock = threading.Lock()
         self.version = 1
+        self._backup_day = ""
+        self._backup_retry_at = 0.0
+        self.backup_dir = self.path.parent / "backups"
         self.state = _empty_state()
-        if self.path.exists():
+        if self.path.exists() or self._backups():
             try:
-                self.state = json.loads(self.path.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, OSError):
-                self.state = _empty_state()
+                self.state = self._load(self.path)
+            except (ValueError, OSError) as exc:
+                # 빈 상태로 시작하면 다음 저장이 남은 데이터까지 덮어쓴다. 멈추고 복구 방법을 알린다.
+                backup = next((b for b in reversed(self._backups()) if self._readable(b)), None)
+                hint = f"최근 백업: {backup}" if backup else "백업 없음"
+                raise RuntimeError(
+                    f"대화 저장 파일을 읽을 수 없어 시작을 멈췄습니다: {self.path} ({exc}). "
+                    f"{hint}. 먼저 서비스를 멈추고(stop), 원본을 다른 이름으로 옮기고 백업을 {self.path}로 복사한 뒤 시작하세요. "
+                    f"빈 방으로 새로 시작하려면 {self.backup_dir} 폴더도 옮기세요."
+                ) from exc
         _ensure_state(self.state)
+
+    def _backups(self) -> list[Path]:
+        return sorted(self.backup_dir.glob(f"{self.path.stem}-????-??-??.json"))
+
+    @staticmethod
+    def _load(path: Path) -> dict:
+        """읽어서 쓸 수 있는 상태를 돌려준다. 내용이 깨졌으면 ValueError."""
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+            if not (isinstance(state, dict) and isinstance(state.get("items", []), list)
+                    and isinstance(state.get("meetings", {}), dict)):
+                raise ValueError("형식이 다름")
+            return _ensure_state(state)
+        except (TypeError, AttributeError, KeyError, RecursionError) as exc:
+            raise ValueError(f"형식이 다름: {exc}") from exc
+
+    def _readable(self, path: Path) -> bool:
+        try:
+            self._load(path)
+            return True
+        except (ValueError, OSError):
+            return False
+
+    def _backup_daily(self) -> None:
+        """그날(KST) 첫 저장 직전의 파일을 하루 한 번 남긴다. 실패해도 대화 저장은 계속한다."""
+        today = kst_day()
+        if self._backup_day == today or time.time() < self._backup_retry_at:
+            return
+        target = self.backup_dir / f"{self.path.stem}-{today}.json"
+        tmp = target.with_suffix(".tmp")
+        try:
+            if self.path.exists() and not target.exists():
+                if not self._readable(self.path):
+                    raise OSError("지금 저장 파일이 깨져 있어 백업하지 않음")
+                self.backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                # 백업 때문에 디스크가 차서 대화 저장이 막히지 않게 여유가 있을 때만 남긴다
+                if shutil.disk_usage(self.backup_dir).free < self.path.stat().st_size * 5:
+                    raise OSError("디스크 여유 공간 부족")
+                shutil.copyfile(self.path, tmp)
+                tmp.chmod(0o600)
+                tmp.replace(target)
+                for old in self._backups()[:-env_int("STATE_BACKUP_DAYS", 14)]:
+                    old.unlink()
+            self._backup_day = today
+        except OSError as exc:
+            self._backup_retry_at = time.time() + 3600
+            print(f"[경고] 대화 백업 실패(1시간 뒤 다시 시도): {exc}", flush=True)
+            with contextlib.suppress(OSError):
+                tmp.unlink()
 
     def save(self, notify: bool = True) -> None:
         _ensure_state(self.state)
@@ -291,6 +352,7 @@ class FileStore:
         tmp = self.path.with_suffix(".tmp")
         tmp.parent.mkdir(parents=True, exist_ok=True)
         tmp.write_text(json.dumps(self.state, ensure_ascii=False), encoding="utf-8")
+        self._backup_daily()
         tmp.replace(self.path)
         if notify:
             self.version += 1
