@@ -216,6 +216,8 @@ def _ensure_state(state: dict) -> dict:
         state["room_policies"] = {}
     if not isinstance(state.get("room_skills"), dict):
         state["room_skills"] = {}
+    if not isinstance(state.get("deleted_artifacts"), dict):
+        state["deleted_artifacts"] = {}
     state.setdefault("cleared_by_session", {})
     state.setdefault("cleared_before_seq", 0)
     state.setdefault("cleared_at", None)
@@ -2826,7 +2828,8 @@ def feed_payload(agent: bool = False, room: Optional[str] = None, session_id: Op
             "room": target_room or DEFAULT_ROOM,
             "local_exec": room_local_exec_policy(target_room or DEFAULT_ROOM),
             "session_id": target_session,
-            "sessions": visible_sessions(target_room or DEFAULT_ROOM, precomputed_visible=vis_all)}
+            "sessions": visible_sessions(target_room or DEFAULT_ROOM, precomputed_visible=vis_all),
+            "deleted_artifacts": list((store.state.get("deleted_artifacts") or {}).get(target_room or DEFAULT_ROOM, []))}
 
 
 @app.get("/api/chat/feed", dependencies=[Depends(rate_limit)])
@@ -3238,6 +3241,11 @@ def chat_attachment(attachment_id: str, t: str = "",
     return Response(content=data, media_type=media_type, headers=headers)
 
 
+class ArtifactDeleteIn(BaseModel):
+    artifact_id: str = Field(..., min_length=1, max_length=240)
+    room: Optional[str] = Field(default=None, max_length=32)
+
+
 @app.delete("/api/chat/attachment/{attachment_id}",
             dependencies=[Depends(rate_limit)])
 def chat_attachment_delete(attachment_id: str,
@@ -3248,9 +3256,49 @@ def chat_attachment_delete(attachment_id: str,
         meta = attachments_store.meta(attachment_id)
         if meta is not None and normalize_room(meta.get("room")) != locked:
             raise HTTPException(status_code=403, detail="다른 방의 첨부 파일입니다")
-    if not attachments_store.delete(attachment_id):
+    deleted_blob = attachments_store.delete(attachment_id)
+    removed_refs = 0
+    with store.lock:
+        _ensure_state(store.state)
+        for item in store.state["items"]:
+            if locked is not None and item_room(item) != locked:
+                continue
+            atts = item.get("attachments")
+            if isinstance(atts, list) and atts:
+                kept = [a for a in atts if str((a or {}).get("id") or "") != attachment_id]
+                if len(kept) != len(atts):
+                    item["attachments"] = kept
+                    removed_refs += len(atts) - len(kept)
+        if removed_refs:
+            store.save()
+    if not deleted_blob and not removed_refs:
         raise HTTPException(status_code=404, detail="첨부 파일을 찾을 수 없음")
-    return {"ok": True}
+    return {"ok": True, "deleted_id": attachment_id, "removed_refs": removed_refs}
+
+
+@app.post("/api/chat/artifact/delete",
+          dependencies=[Depends(rate_limit)])
+def chat_artifact_delete(body: ArtifactDeleteIn,
+                         who: str = Depends(require_session_or_api_key)):
+    require_owner_identity(who)
+    eff_room = room_for_identity(who, body.room)
+    art_id = body.artifact_id.strip()
+    if not art_id:
+        raise HTTPException(status_code=422, detail="삭제할 파일 ID가 비어 있습니다")
+    with store.lock:
+        _ensure_state(store.state)
+        deleted_map = store.state["deleted_artifacts"]
+        cur = deleted_map.get(eff_room)
+        if not isinstance(cur, list):
+            cur = []
+        if art_id not in cur:
+            cur.append(art_id)
+            if len(cur) > 500:
+                cur = cur[-500:]
+            deleted_map[eff_room] = cur
+            store.save()
+        result = list(cur)
+    return {"ok": True, "artifact_id": art_id, "deleted_artifacts": result}
 
 
 # ---------------------------------------------------------------- 안건
