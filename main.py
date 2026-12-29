@@ -36,6 +36,7 @@ import uuid
 import zipfile
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Literal, Optional, Union
 
@@ -84,9 +85,21 @@ DEFAULT_SESSION_ID = "default"
 DEFAULT_SESSION_TITLE = "기본 회의실"
 
 
+def _clean_id(raw: str, limit: int) -> str:
+    return re.sub(r"[^a-z0-9_-]", "", raw.strip().lower())[:limit]
+
+
+# 피드 한 번에 수천 번 불린다. 짧은 값만 기억해서, 요청에 실린 긴 글자가 메모리에 쌓이지 않게 한다.
+_clean_short_id = lru_cache(maxsize=2048)(_clean_id)
+
+
+def _normalize_id(raw: Optional[str], limit: int) -> str:
+    raw = raw or ""
+    return _clean_short_id(raw, limit) if len(raw) <= 64 else _clean_id(raw, limit)
+
+
 def normalize_room(room: Optional[str]) -> str:
-    cleaned = re.sub(r"[^a-z0-9_-]", "", (room or "").strip().lower())[:32]
-    return cleaned or DEFAULT_ROOM
+    return _normalize_id(room, 32) or DEFAULT_ROOM
 
 
 def item_room(obj: Optional[dict]) -> str:
@@ -96,8 +109,7 @@ def item_room(obj: Optional[dict]) -> str:
 
 
 def normalize_session_id(session_id: Optional[str]) -> str:
-    cleaned = re.sub(r"[^a-z0-9_-]", "", (session_id or "").strip().lower())[:40]
-    return cleaned or DEFAULT_SESSION_ID
+    return _normalize_id(session_id, 40) or DEFAULT_SESSION_ID
 
 
 def item_session_id(obj: Optional[dict]) -> str:
@@ -224,6 +236,10 @@ def env_int(name: str, default: int) -> int:
         return default
 
 
+# 마지막으로 전체를 훑은 items 목록과 그때의 길이. 피드 한 번에 여러 번 불려도 한 번만 훑는다.
+_ensured_items: tuple[Optional[list], int] = (None, -1)
+
+
 def _ensure_state(state: dict) -> dict:
     """기존 저장 데이터 마이그레이션. 원본은 보존하고 새 필드만 채운다."""
     state.setdefault("items", [])
@@ -260,17 +276,24 @@ def _ensure_state(state: dict) -> dict:
         downloads["total"] = 0
     if not isinstance(downloads.get("days"), dict):
         downloads["days"] = {}
-    next_seq = state.get("next_seq") or 1
-    for idx, item in enumerate(state["items"], start=1):
-        item.setdefault("seq", idx)
-        item.setdefault("display_seq", item["seq"])
-        item.setdefault("reply_to", None)
-        item.setdefault("reply_quote", None)
-        item.setdefault("agenda_id", None)
-        item.setdefault("attachments", [])
-        item.setdefault("session_id", DEFAULT_SESSION_ID)
-        next_seq = max(next_seq, item["display_seq"] + 1, item["seq"] + 1)
-    state["next_seq"] = next_seq
+    global _ensured_items
+    items = state["items"]
+    count = len(items)
+    if not state.get("next_seq") or _ensured_items[0] is not items or _ensured_items[1] != count:
+        next_seq = state.get("next_seq") or 1
+        for idx, item in enumerate(items, start=1):
+            item.setdefault("seq", idx)
+            item.setdefault("display_seq", item["seq"])
+            item.setdefault("reply_to", None)
+            item.setdefault("reply_quote", None)
+            item.setdefault("agenda_id", None)
+            item.setdefault("attachments", [])
+            item.setdefault("session_id", DEFAULT_SESSION_ID)
+            next_seq = max(next_seq, item["display_seq"] + 1, item["seq"] + 1)
+        # 피드는 잠금 없이 여기로 온다. 훑는 사이 다른 요청이 올린 번호를 낮추면 같은 번호가 두 번 나간다.
+        if next_seq > (state.get("next_seq") or 0):
+            state["next_seq"] = next_seq
+        _ensured_items = (items, count)
     for agenda in state["agendas"]:
         agenda.setdefault("status", "waiting")
         agenda.setdefault("meeting_id", None)
@@ -820,14 +843,17 @@ def attachment_meta(row: dict) -> dict:
 
 
 class FileAttachments:
-    """파일 폴백용 첨부 저장. STATE_PATH 옆 attachments.json에 base64로 둔다.
+    """DATABASE_URL이 없을 때의 첨부 저장. 오라클 서버도 이것을 쓴다.
 
-    운영(Neon)에서는 쓰지 않는다. 테스트와 로컬 실행 전용.
+    STATE_PATH 옆 attachments.json에는 이름·크기 같은 정보만 두고, 내용은 attachments/ 폴더에
+    파일로 둔다. 내용까지 JSON에 두면 모든 첨부가 메모리에 올라가고, 하나 올릴 때마다 전부 다시 쓴다.
+    예전 방식으로 저장된 항목(JSON 안의 data)은 그대로 읽는다.
     """
 
     def __init__(self, path: str):
         self.path = Path(path)
         self.lock = threading.Lock()
+        self.blob_dir = self.path.parent / "attachments"
         self.rows: dict[str, dict] = {}
         if self.path.exists():
             try:
@@ -840,11 +866,22 @@ class FileAttachments:
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.rows, ensure_ascii=False),
                        encoding="utf-8")
+        with contextlib.suppress(OSError):
+            tmp.chmod(0o600)
         tmp.replace(self.path)
+
+    def _blob(self, attachment_id: str) -> Path:
+        # 파일 이름은 해시로 만든다. id에 무엇이 들어 있어도 폴더 밖을 가리킬 수 없다.
+        return self.blob_dir / hashlib.sha256(attachment_id.encode()).hexdigest()
 
     def put(self, row: dict, data: bytes) -> None:
         with self.lock:
-            self.rows[row["id"]] = {**row, "data": base64.b64encode(data).decode()}
+            self.blob_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            blob = self._blob(row["id"])
+            tmp = blob.with_suffix(".tmp")
+            tmp.write_bytes(data)
+            tmp.replace(blob)
+            self.rows[row["id"]] = dict(row)
             self._save()
 
     def get(self, attachment_id: str) -> Optional[tuple[dict, bytes]]:
@@ -854,7 +891,12 @@ class FileAttachments:
         meta = {k: row.get(k) for k in
                 ("id", "filename", "content_type", "size", "created_at",
                  "uploaded_by", "room")}
-        return meta, base64.b64decode(row["data"])
+        if "data" in row:
+            return meta, base64.b64decode(row["data"])
+        try:
+            return meta, self._blob(attachment_id).read_bytes()
+        except OSError:
+            return None
 
     def meta(self, attachment_id: str) -> Optional[dict]:
         row = self.rows.get(attachment_id)
@@ -877,6 +919,8 @@ class FileAttachments:
                 return False
             del self.rows[attachment_id]
             self._save()
+            with contextlib.suppress(OSError):
+                self._blob(attachment_id).unlink()
             return True
 
 
@@ -1013,6 +1057,18 @@ def attachment_context(metas: list[dict]) -> str:
 
 _rate: dict[str, deque] = defaultdict(deque)
 _rate_lock = threading.Lock()
+_RATE_MAX_BUCKETS = 2000
+_rate_pruned_at = 0.0
+
+
+def _prune_buckets(now: float) -> None:
+    """1분 넘게 조용한 통은 버린다. 없는 주소를 계속 바꿔 부르면 메모리가 끝없이 늘기 때문이다."""
+    global _rate_pruned_at
+    if len(_rate) <= _RATE_MAX_BUCKETS or now - _rate_pruned_at < 10:
+        return
+    _rate_pruned_at = now
+    for key in [k for k, bucket in _rate.items() if not bucket or bucket[-1] <= now - 60]:
+        del _rate[key]
 
 
 def _check_bucket(key: str, limit: int, now: float) -> None:
@@ -1033,6 +1089,7 @@ def rate_limit(request: Request) -> None:
     """IP·경로 제한 + 방별 제한(한 방이 서버 전체를 채우지 못하게)."""
     now = time.time()
     with _rate_lock:
+        _prune_buckets(now)
         _check_bucket(
             f"{request.client.host if request.client else '?'}:{request.url.path}",
             env_int("RATE_LIMIT_PER_MIN", 300), now)
@@ -1676,6 +1733,16 @@ def quote_context(quote: Optional[dict]) -> str:
     return f"\n[답글 대상] {quote['name']}: {quote['text']}"
 
 
+def cleared_floor(room: Optional[str], session_id: Optional[str]) -> int:
+    """이 화면에 걸린 비우기 기준선. 다른 기기에서 비운 것도 증분으로 받는 화면이 알아챈다."""
+    floors = [store.state.get("cleared_before_seq", 0)]
+    if room is not None:
+        floors.append((store.state.get("cleared_by_room") or {}).get(room, 0))
+        if session_id is not None:
+            floors.append((store.state.get("cleared_by_session") or {}).get(f"{room}:{session_id}", 0))
+    return max(floors)
+
+
 def is_visible(item: dict) -> bool:
     """화면 비우기 이후 표시 여부. 원본 삭제가 아니라 표시 기준선이다."""
     global_floor = store.state.get("cleared_before_seq", 0)
@@ -1823,6 +1890,12 @@ def touch_display(item: dict) -> None:
     _ensure_state(store.state)
     item["display_seq"] = store.state["next_seq"]
     store.state["next_seq"] += 1
+
+
+def mark_changed(item: dict) -> None:
+    """바뀐 항목을 증분 피드(after_seq)로 받는 화면에도 내려보낸다. 비운 항목은 되살리지 않는다(안건 대화는 비워도 보인다)."""
+    if is_visible(item) or item.get("agenda_id"):
+        touch_display(item)
 
 
 def visible_agendas(room: Optional[str] = None) -> list[dict]:
@@ -1996,6 +2069,7 @@ def end_meeting(meeting: dict, consensus: bool = False) -> None:
             i["status"] = "done"
             i["passed"] = True
             i["replied_at"] = now_iso()
+            mark_changed(i)
 
 
 APP_VERSION = "2026.12.16-mention-call-sessions"
@@ -2072,7 +2146,7 @@ def _sanitize_nickname(raw: Optional[str]) -> str:
 def room_default_owner_name(room: str, email: Optional[str] = None) -> str:
     _ensure_state(store.state)
     r = normalize_room(room)
-    from_email = _email_local_id(email)
+    from_email = _email_local_id(room_owner_email(r, email))
     if from_email:
         return from_email
     entry = (store.state.get("room_nicknames") or {}).get(r)
@@ -2110,8 +2184,15 @@ def owner_display_name(room: str, email: Optional[str] = None) -> str:
     return room_default_owner_name(room, email=email)
 
 
+def room_owner_email(room: str, email: Optional[str]) -> Optional[str]:
+    """이 방 주인의 이메일일 때만 돌려준다. 관리자가 초대한 방을 들여다볼 때 관리자 ID가 그 방 이름이 되지 않게 한다."""
+    if not _email_local_id(email):
+        return None
+    return email if room_for_identity(str(email)) == normalize_room(room) else None
+
+
 def record_room_google_id(room: str, email: Optional[str]) -> None:
-    gid = _email_local_id(email)
+    gid = _email_local_id(room_owner_email(room, email))
     if not gid:
         return
     with store.lock:
@@ -2139,7 +2220,7 @@ def chat_set_nickname(body: NicknameIn, email: str = Depends(require_session_or_
     require_owner_identity(email)
     eff_room = room_for_identity(email, body.room)
     nick = _sanitize_nickname(body.nickname)
-    gid = _email_local_id(email)
+    gid = _email_local_id(room_owner_email(eff_room, email))
     with store.lock:
         _ensure_state(store.state)
         nicks = store.state.setdefault("room_nicknames", {})
@@ -3122,12 +3203,14 @@ def feed_payload(
     # 안건 대화는 화면 비우기와 무관하게 보존·복원된다(안건별 분리 표시).
     # 일반 대화(agenda_id 없음)만 비우기 기준선을 따른다.
     all_items = store.state["items"]
-    vis_all = [i for i in all_items if is_visible(i)]
-    shown_items = all_items if agent else [
-        i for i in all_items
-        if is_visible(i) or i.get("agenda_id")]
-    if target_room is not None:
-        shown_items = [i for i in shown_items if item_room(i) == target_room]
+    room_items = (all_items if target_room is None
+                  else [i for i in all_items if item_room(i) == target_room])
+    vis_items = [i for i in room_items if is_visible(i)]
+    if agent:
+        shown_items = room_items
+    else:
+        vis_ids = {i["id"] for i in vis_items}
+        shown_items = [i for i in room_items if i["id"] in vis_ids or i.get("agenda_id")]
     if target_session is not None:
         shown_items = [i for i in shown_items if item_session_id(i) == target_session]
     meetings = (
@@ -3228,15 +3311,9 @@ def feed_payload(
             "ended_meetings": ended[-5:],
             "agendas": visible_agendas(target_room),
             "cleared_at": store.state.get("cleared_at"),
-            "cleared_before_seq": store.state.get("cleared_before_seq", 0),
-            "hidden_count": (sum(1 for i in all_items
-                                 if item_room(i) == target_room
-                                 and not is_visible(i)))
-                            if target_room is not None
-                            else len(all_items) - len(vis_all),
-            "total_items": (sum(1 for i in all_items
-                                if item_room(i) == target_room)
-                            if target_room is not None else len(all_items)),
+            "cleared_before_seq": cleared_floor(target_room, target_session),
+            "hidden_count": len(room_items) - len(vis_items),
+            "total_items": len(room_items),
             "total_session_items": total_session_items,
             "has_more": has_more,
             "oldest_seq": oldest_seq,
@@ -3250,7 +3327,7 @@ def feed_payload(
             "owner_default_name": room_default_owner_name(eff_room, email=identity_email),
             "local_exec": room_local_exec_policy(eff_room),
             "session_id": target_session,
-            "sessions": visible_sessions(eff_room, precomputed_visible=vis_all, include_archived=include_archived),
+            "sessions": visible_sessions(eff_room, precomputed_visible=vis_items, include_archived=include_archived),
             "archived_sessions_count": count_archived_sessions(eff_room),
             "deleted_artifacts": list((store.state.get("deleted_artifacts") or {}).get(eff_room, []))}
 
@@ -3270,7 +3347,8 @@ def chat_feed(
     effective = room_for_identity(email, room)
     if "@" in str(email or "") and not str(email).startswith("api_key:"):
         cur_nick = (store.state.get("room_nicknames") or {}).get(effective)
-        if not isinstance(cur_nick, dict) or not cur_nick.get("google_id"):
+        gid = _email_local_id(room_owner_email(effective, email))
+        if gid and (not isinstance(cur_nick, dict) or cur_nick.get("google_id") != gid):
             record_room_google_id(effective, email)
     norm_sid = (
         normalize_session_id(session_id)
@@ -3776,6 +3854,7 @@ def chat_attachment_delete(attachment_id: str,
                 kept = [a for a in atts if str((a or {}).get("id") or "") != attachment_id]
                 if len(kept) != len(atts):
                     item["attachments"] = kept
+                    mark_changed(item)
                     removed_refs += len(atts) - len(kept)
         if removed_refs:
             store.save()
@@ -4670,6 +4749,7 @@ def delete_room_skill(skill_id: str, room: Optional[str] = None, email: str = De
 # ---------------------------------------------------------------------------
 
 A2A_PROTOCOL_VERSION = "0.2.5"
+A2A_MAX_TEXT = 8000  # /api/chat/send와 같은 상한
 
 
 def _a2a_agent_card(base_url: str) -> dict:
@@ -4709,8 +4789,8 @@ def _a2a_agent_card(base_url: str) -> dict:
             "url": clean_base or "https://github.com/Jinchaejapchae/ai-office",
         },
         "capabilities": {
-            "streaming": True,
-            "pushNotifications": True,
+            "streaming": False,
+            "pushNotifications": False,
             "stateTransitionHistory": False,
         },
         "securitySchemes": {
@@ -4868,6 +4948,9 @@ async def a2a_jsonrpc(request: Request, x_api_key: str = Header(default="")):
     method = body["method"].strip()
     params = body.get("params") if isinstance(body.get("params"), dict) else {}
     locked_room = ident["room"]
+    # message/send는 '사용자 지시'로 기록된다. 비서 키로 허용하면 비서가 사용자 승인을 대신할 수 있다.
+    if ident["role"] == "agent" and method in ("message/send", "tasks/send", "tasks/cancel"):
+        return _a2a_jsonrpc_error(req_id, -32003, "Forbidden: agent keys cannot act as the room owner")
 
     if method in ("agent/getCard", "agent/authenticatedExtendedCard"):
         return _a2a_jsonrpc_ok(req_id, _a2a_agent_card(str(request.base_url)))
@@ -4877,6 +4960,8 @@ async def a2a_jsonrpc(request: Request, x_api_key: str = Header(default="")):
         text = _a2a_extract_text(msg_obj)
         if not text:
             return _a2a_jsonrpc_error(req_id, -32602, "Invalid params: message.parts text is required")
+        if len(text) > A2A_MAX_TEXT:
+            return _a2a_jsonrpc_error(req_id, -32602, f"Invalid params: text is longer than {A2A_MAX_TEXT} characters")
 
         meta = params.get("metadata") if isinstance(params.get("metadata"), dict) else {}
         req_room = str(meta.get("room") or "").strip() or None
@@ -4898,8 +4983,8 @@ async def a2a_jsonrpc(request: Request, x_api_key: str = Header(default="")):
             _ensure_state(store.state)
             participants = [req_target] if req_target else list(AGENTS)
             mentioned = [req_target] if req_target else [a for a in find_mentions(text) if a in participants]
-            meeting_id = str(params.get("id") or "").strip() or uuid.uuid4().hex
-            if meeting_id in store.state["meetings"]:
+            meeting_id = str(params.get("id") or "").strip()
+            if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", meeting_id) or meeting_id in store.state["meetings"]:
                 meeting_id = uuid.uuid4().hex
             meeting = {
                 "meeting_id": meeting_id,
@@ -4984,6 +5069,7 @@ async def a2a_jsonrpc(request: Request, x_api_key: str = Header(default="")):
                     item["passed"] = True
                     item["cancelled"] = True
                     item["replied_at"] = now_iso()
+                    mark_changed(item)
             meeting["ended"] = True
             meeting["claim_queue"] = []
             store.save()
