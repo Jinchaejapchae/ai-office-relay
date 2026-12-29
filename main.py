@@ -1166,6 +1166,40 @@ def agent_status_for(room: Optional[str]) -> dict:
     return dict(store.state["agent_status"].get(normalize_room(room)) or {})
 
 
+# 비서가 마지막으로 signal/pending을 확인한 시각. 자주 바뀌므로 메모리에만 둔다
+# (재시작하면 비서가 다시 확인할 때 채워진다). 방 None은 모든 방을 보는 키다.
+PRESENCE_IDLE_SECONDS = 360   # 5분 주기로 확인하는 비서까지 포함
+PRESENCE_BUSY_SECONDS = 900   # 일감을 받아 가면 답할 때까지 다시 확인하지 않는다
+_agent_presence: dict[tuple[Optional[str], str], float] = {}
+
+
+def note_agent_presence(room: Optional[str], source: str, has_work: bool) -> None:
+    window = PRESENCE_BUSY_SECONDS if has_work else PRESENCE_IDLE_SECONDS
+    _agent_presence[(room, source)] = time.monotonic() + window
+
+
+def online_agents(room: str) -> list[str]:
+    """지금 이 방의 지시를 받아 갈 수 있는 비서들."""
+    now = time.monotonic()
+    return sorted({source for (seen_room, source), until in list(_agent_presence.items())
+                   if until > now and seen_room in (None, normalize_room(room))})
+
+
+def feed_agent_status(room: str) -> dict:
+    """화면용 비서 상태. 한도 소진 보고가 먼저고, 나머지는 실제 접속 여부를 따른다.
+
+    대화 기록으로 판단하면 답이 아직 없는 새 세션에서 모두 미연결로 보인다.
+    """
+    online = online_agents(room)
+    # 예전에 보고한 ok는 지금 접속해 있을 때만 믿는다
+    status = {source: entry for source, entry in agent_status_for(room).items()
+              if entry.get("status") != "ok" or source in online}
+    for source in online:
+        if (status.get(source) or {}).get("status") not in ("ok", "quota_exceeded"):
+            status[source] = {"status": "ok", "reset_at": None, "updated_at": None}
+    return status
+
+
 def set_agent_status(room: str, source: str, status: str,
                      reset_at: Optional[str] = None) -> dict:
     """비서 상태 기록. 한도 소진으로 새로 바뀌면 방에 고정 문구로 한 번 안내한다.
@@ -2398,6 +2432,7 @@ def chat_signal(
         if i["source"] == source and i["status"] == "pending"
         and (target_room is None or item_room(i) == target_room)
     )
+    note_agent_presence(target_room, source, count > 0)
     return {"has_pending": count > 0, "count": count}
 
 
@@ -2547,6 +2582,7 @@ def chat_pending(
         if i["source"] == source and i["status"] == "pending"
         and (target_room is None or item_room(i) == target_room)
     ]
+    note_agent_presence(target_room, source, bool(items))
     # 지목받은 항목 우선
     items.sort(key=lambda i: 0 if source in i.get("mentioned", []) else 1)
     eff_room = item_room(items[0]) if items else (target_room or DEFAULT_ROOM)
@@ -3090,7 +3126,7 @@ def feed_payload(
             "oldest_seq": oldest_seq,
             "newest_seq": newest_seq,
             "delta": is_delta,
-            "agent_status": agent_status_for(target_room),
+            "agent_status": feed_agent_status(eff_room),
             "operator_notice": OPERATOR_NOTICE,
             "room": eff_room,
             "local_exec": room_local_exec_policy(eff_room),
@@ -3119,8 +3155,9 @@ def chat_feed(
         else "all"
     )
     ver = getattr(store, "version", 0)
+    # 접속한 비서가 바뀌거나 커서·옵션이 다르면 대화가 그대로여도 새로 내려준다
     etag = (
-        f'W/"{effective}:{norm_sid}:{ver}:'
+        f'W/"{effective}:{norm_sid}:{ver}:{"+".join(online_agents(effective))}:'
         f'{limit or ""}:{before_seq or ""}:{after_seq or ""}:'
         f'{int(compact_html)}:{int(include_archived)}"'
     )
@@ -3304,7 +3341,12 @@ def chat_agent_status(body: AgentStatusIn,
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=timezone.utc)
         reset_at = parsed.astimezone(timezone.utc).isoformat()
-    room = agent_visible_room(ident["room"], source) or DEFAULT_ROOM
+    visible_room = agent_visible_room(ident["room"], source)
+    room = visible_room or DEFAULT_ROOM
+    if body.status == "offline":
+        _agent_presence.pop((visible_room, source), None)
+    elif body.status == "ok":
+        note_agent_presence(visible_room, source, False)
     with store.lock:
         entry = set_agent_status(room, source, body.status, reset_at)
         store.save()
