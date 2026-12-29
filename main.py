@@ -85,10 +85,21 @@ DEFAULT_SESSION_ID = "default"
 DEFAULT_SESSION_TITLE = "기본 회의실"
 
 
-@lru_cache(maxsize=1024)
+def _clean_id(raw: str, limit: int) -> str:
+    return re.sub(r"[^a-z0-9_-]", "", raw.strip().lower())[:limit]
+
+
+# 피드 한 번에 수천 번 불린다. 짧은 값만 기억해서, 요청에 실린 긴 글자가 메모리에 쌓이지 않게 한다.
+_clean_short_id = lru_cache(maxsize=2048)(_clean_id)
+
+
+def _normalize_id(raw: Optional[str], limit: int) -> str:
+    raw = raw or ""
+    return _clean_short_id(raw, limit) if len(raw) <= 64 else _clean_id(raw, limit)
+
+
 def normalize_room(room: Optional[str]) -> str:
-    cleaned = re.sub(r"[^a-z0-9_-]", "", (room or "").strip().lower())[:32]
-    return cleaned or DEFAULT_ROOM
+    return _normalize_id(room, 32) or DEFAULT_ROOM
 
 
 def item_room(obj: Optional[dict]) -> str:
@@ -97,10 +108,8 @@ def item_room(obj: Optional[dict]) -> str:
     return normalize_room(obj.get("room"))
 
 
-@lru_cache(maxsize=4096)
 def normalize_session_id(session_id: Optional[str]) -> str:
-    cleaned = re.sub(r"[^a-z0-9_-]", "", (session_id or "").strip().lower())[:40]
-    return cleaned or DEFAULT_SESSION_ID
+    return _normalize_id(session_id, 40) or DEFAULT_SESSION_ID
 
 
 def item_session_id(obj: Optional[dict]) -> str:

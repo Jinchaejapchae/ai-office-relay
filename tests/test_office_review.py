@@ -251,3 +251,12 @@ def test_idle_rate_buckets_are_dropped(client, monkeypatch):
     main._rate["busy"].append(time.time())
     client.get("/.well-known/agent.json")
     assert "busy" in main._rate and not [k for k in main._rate if k.startswith("9.9.9.9")]
+
+
+def test_long_ids_are_not_kept_in_memory():
+    main._clean_short_id.cache_clear()
+    assert main.normalize_session_id("A" * 5000) == "a" * 40
+    assert main.normalize_room("B" * 5000) == "b" * 32
+    assert main._clean_short_id.cache_info().currsize == 0
+    assert main.normalize_room(" Wife! ") == "wife" and main.normalize_room(None) == main.DEFAULT_ROOM
+    assert main._clean_short_id.cache_info().currsize == 2
