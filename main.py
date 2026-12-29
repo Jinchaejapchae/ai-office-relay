@@ -211,8 +211,25 @@ def allowed_emails() -> set[str]:
     return {e.strip().lower() for e in env("ALLOWED_EMAILS").split(",") if e.strip()}
 
 
+_warned_session_secret = False
+
+
 def session_secret() -> bytes:
-    secret = env("SESSION_SECRET") or env("RELAY_SHARED_KEY")
+    """로그인 토큰·첨부 링크 서명 키.
+
+    SESSION_SECRET이 없으면 예전처럼 RELAY_SHARED_KEY를 쓰는데, 그러면 공용 키를 가진
+    누구나 아무 이메일의 로그인 토큰을 만들 수 있다. 바꾸면 기존 로그인과 예전 첨부
+    링크가 한 번 끊기므로 자동으로 바꾸지 않고 경고만 남긴다.
+    """
+    global _warned_session_secret
+    secret = env("SESSION_SECRET")
+    if not secret:
+        if not _warned_session_secret:
+            _warned_session_secret = True
+            print("[경고] SESSION_SECRET이 없어 RELAY_SHARED_KEY로 로그인 토큰을 서명합니다. "
+                  "공용 키를 가진 쪽이 로그인 토큰을 만들 수 있으니 SESSION_SECRET을 따로 넣어 주세요.",
+                  flush=True)
+        secret = env("RELAY_SHARED_KEY")
     return secret.encode()
 
 
@@ -1104,10 +1121,29 @@ def rate_limit(request: Request) -> None:
 
 # ---------------------------------------------------------------- 인증
 
+def admin_key_configured() -> bool:
+    """RELAY_ADMIN_KEY가 있으면 방 관리·앱 배포는 그 키로만 한다.
+
+    RELAY_SHARED_KEY는 여러 비서가 나눠 쓰는 키라서, 그 키 하나로 방 발급·키 교체·
+    앱 업데이트 파일 교체까지 되면 비서 한 곳만 새어도 서버 전체가 넘어간다.
+    """
+    return bool(env("RELAY_ADMIN_KEY"))
+
+
+def is_admin_key(x_api_key: str) -> bool:
+    """관리자 전용 키인지. RELAY_ADMIN_KEY가 없으면 예전처럼 RELAY_SHARED_KEY가 관리자다."""
+    if not x_api_key:
+        return False
+    expected = env("RELAY_ADMIN_KEY") or env("RELAY_SHARED_KEY")
+    return bool(expected) and hmac.compare_digest(x_api_key, expected)
+
+
 def require_api_key(x_api_key: str = Header(default="")) -> None:
-    expected = env("RELAY_SHARED_KEY")
-    if not expected or not hmac.compare_digest(x_api_key, expected):
+    """방 키 교체·비서 키 발급·방 삭제 같은 관리자 행동."""
+    if key_identity(x_api_key) is None:
         raise HTTPException(status_code=401, detail="API 키 인증 실패")
+    if not is_admin_key(x_api_key):
+        raise HTTPException(status_code=403, detail="관리자 키가 필요합니다")
 
 
 def _key_hash(key: str) -> str:
@@ -1118,6 +1154,14 @@ def dynamic_rooms() -> dict:
     """관리자 API로 만든 방 레지스트리. {room: {key_hash, owner_email, created_at}}"""
     _ensure_state(store.state)
     return store.state["rooms"]
+
+
+def default_room_keys() -> dict:
+    """기본 방의 역할 키 해시. {owner_key_hash, agent_keys: {source: hash}}"""
+    info = store.state.get("default_room_keys")
+    if not isinstance(info, dict):
+        info = store.state["default_room_keys"] = {}
+    return info
 
 
 def key_identity(x_api_key: str) -> Optional[dict]:
@@ -1131,6 +1175,9 @@ def key_identity(x_api_key: str) -> Optional[dict]:
     """
     if not x_api_key:
         return None
+    admin = env("RELAY_ADMIN_KEY")
+    if admin and hmac.compare_digest(x_api_key, admin):
+        return {"room": None, "role": "admin", "source": None}
     expected = env("RELAY_SHARED_KEY")
     if expected and hmac.compare_digest(x_api_key, expected):
         return {"room": None, "role": "admin", "source": None}
@@ -1138,6 +1185,14 @@ def key_identity(x_api_key: str) -> Optional[dict]:
         if hmac.compare_digest(x_api_key, key):
             return {"room": room, "role": "legacy", "source": None}
     digest = _key_hash(x_api_key)
+    # 기본 방(lee)도 비서별 키를 받을 수 있다. 공용 키를 비서들에게서 거둘 수 있게 하려고.
+    default_info = default_room_keys()
+    for source, stored in (default_info.get("agent_keys") or {}).items():
+        if stored and hmac.compare_digest(digest, stored):
+            return {"room": DEFAULT_ROOM, "role": "agent", "source": source}
+    stored = default_info.get("owner_key_hash")
+    if stored and hmac.compare_digest(digest, stored):
+        return {"room": DEFAULT_ROOM, "role": "owner", "source": None}
     for room, info in dynamic_rooms().items():
         info = info or {}
         room = normalize_room(room)
@@ -1452,7 +1507,7 @@ def require_admin(
         ident = key_identity(x_api_key)
         if ident is None:
             raise HTTPException(status_code=401, detail="API 키 인증 실패")
-        if ident["role"] != "admin":
+        if ident["role"] != "admin" or not is_admin_key(x_api_key):
             raise HTTPException(status_code=403, detail="관리자만 방을 관리할 수 있습니다")
         return "agent"
     if authorization.startswith("Bearer "):
@@ -1631,7 +1686,12 @@ class SessionDeleteIn(BaseModel):
 
 # ---------------------------------------------------------------- 앱
 
-app = FastAPI(title="AI 비서실 릴레이")
+# API 문서(/docs, /openapi.json)는 공개 서버에서 전체 API 지도를 보여 주므로 기본으로 끈다.
+_api_docs = env("ENABLE_API_DOCS").lower() in ("1", "true", "yes")
+app = FastAPI(title="AI 비서실 릴레이",
+              docs_url="/docs" if _api_docs else None,
+              redoc_url="/redoc" if _api_docs else None,
+              openapi_url="/openapi.json" if _api_docs else None)
 
 class SafeGZipMiddleware:
     """Compress JSON payloads >= 500B while bypassing SSE streaming (/api/chat/events)."""
@@ -2359,7 +2419,10 @@ def admin_create_room(body: RoomCreateIn):
 @app.get("/api/admin/rooms", dependencies=[Depends(rate_limit),
                                         Depends(require_admin)])
 def admin_list_rooms():
-    rooms = [{"room": DEFAULT_ROOM, "kind": "default", "owner_email": None}]
+    default_info = default_room_keys()
+    rooms = [{"room": DEFAULT_ROOM, "kind": "default", "owner_email": None,
+              "owner_active": bool(default_info.get("owner_key_hash")),
+              "agent_sources": sorted((default_info.get("agent_keys") or {}).keys())}]
     rooms += [{"room": r, "kind": "env", "owner_email": None}
               for r in sorted(room_api_keys())]
     rooms += [{"room": normalize_room(r), "kind": "dynamic",
@@ -2382,7 +2445,14 @@ def admin_rotate_room_key(room: str, body: Optional[RotateKeyIn] = None):
     field = {"legacy": "key_hash", "owner": "owner_key_hash",
              "agent": "agent_key_hash"}[role]
     with store.lock:
-        info = dynamic_rooms().get(room)
+        if room == DEFAULT_ROOM:
+            if role != "owner":
+                raise HTTPException(
+                    status_code=422,
+                    detail="기본 방은 owner 키만 새로 만들 수 있습니다(비서 키는 agent-keys)")
+            info = default_room_keys()
+        else:
+            info = dynamic_rooms().get(room)
         if info is None:
             raise HTTPException(status_code=404,
                                 detail="동적 방이 아닙니다(환경변수 방은 env에서 교체)")
@@ -2399,7 +2469,7 @@ def admin_issue_agent_key(room: str, body: AgentKeyIn):
     """비서별 전용 키 발급. 발신자가 키에서 결정돼 다른 비서를 사칭할 수 없다."""
     room = normalize_room(room)
     with store.lock:
-        info = dynamic_rooms().get(room)
+        info = default_room_keys() if room == DEFAULT_ROOM else dynamic_rooms().get(room)
         if info is None:
             raise HTTPException(status_code=404, detail="동적 방이 아닙니다")
         api_key = secrets.token_urlsafe(32)
@@ -2408,6 +2478,20 @@ def admin_issue_agent_key(room: str, body: AgentKeyIn):
     return {"ok": True, "room": room, "source": body.source,
             "api_key": api_key,
             "note": "이 키는 지금 한 번만 표시됩니다. 해당 비서 세션에만 넣어 주세요."}
+
+
+@app.delete("/api/admin/rooms/{room}/agent-keys/{source}",
+            dependencies=[Depends(rate_limit), Depends(require_api_key)])
+def admin_revoke_agent_key(room: str, source: str):
+    """비서 한 곳의 키만 폐기한다. 새어 나간 비서 하나만 끊을 때 쓴다."""
+    room = normalize_room(room)
+    with store.lock:
+        info = default_room_keys() if room == DEFAULT_ROOM else dynamic_rooms().get(room)
+        if info is None or source not in (info.get("agent_keys") or {}):
+            raise HTTPException(status_code=404, detail="그 비서 키가 없습니다")
+        info["agent_keys"].pop(source, None)
+        store.save(notify=False)
+    return {"ok": True, "room": room, "source": source, "agent_key_revoked": True}
 
 
 @app.post("/api/admin/rooms/{room}/revoke-legacy-key",
@@ -3855,6 +3939,11 @@ def chat_attachment(attachment_id: str, t: str = "",
         "X-Content-Type-Options": "nosniff",
     }
     media_type = meta["content_type"]
+    if disposition == "inline" and not is_html:
+        # SVG 같은 이미지는 주소를 직접 열면 스크립트가 돌 수 있다. <img>·<video> 표시는 영향 없다.
+        headers["Content-Security-Policy"] = (
+            "sandbox; default-src 'none'; style-src 'unsafe-inline'; "
+            "img-src data: blob:; media-src data: blob:")
     if is_html:
         # HTML 결과물은 불투명 출처(opaque origin)로 격리한다.
         # allow-same-origin이 없어 대시보드 키·쿠키에 접근할 수 없고,
