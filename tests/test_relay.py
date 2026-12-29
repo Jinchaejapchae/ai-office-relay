@@ -1138,6 +1138,8 @@ def test_sse_events_pushes_immediately_on_store_save():
     import asyncio
 
     class _DummyReq:
+        headers = {}
+
         async def is_disconnected(self):
             return False
 

@@ -255,6 +255,9 @@ def _ensure_state(state: dict) -> dict:
     state.setdefault("sessions_by_room", {})
     if not isinstance(state.get("push_subs"), list):
         state["push_subs"] = []
+    # 로그아웃한 로그인 토큰: {서명의 sha256: 원래 만료 시각}
+    if not isinstance(state.get("revoked_sessions"), dict):
+        state["revoked_sessions"] = {}
     if not isinstance(state.get("room_policies"), dict):
         state["room_policies"] = {}
     if not isinstance(state.get("room_skills"), dict):
@@ -1289,10 +1292,20 @@ def set_agent_status(room: str, source: str, status: str,
 
 
 def make_session_token(email: str) -> str:
-    payload = {"email": email, "exp": int(time.time()) + SESSION_TTL_SECONDS}
+    # jti: 같은 계정이 같은 순간에 로그인해도 기기마다 토큰이 달라야 그 기기만 로그아웃할 수 있다
+    payload = {"email": email, "exp": int(time.time()) + SESSION_TTL_SECONDS, "jti": secrets.token_hex(8)}
     body = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
     sig = hmac.new(session_secret(), body.encode(), hashlib.sha256).hexdigest()
     return f"{body}.{sig}"
+
+
+def _session_key(authorization: str) -> str:
+    """토큰을 그대로 저장하지 않으려고 서명 부분의 해시만 쓴다."""
+    return hashlib.sha256(authorization.rsplit(".", 1)[-1].strip().encode()).hexdigest()
+
+
+def session_revoked(authorization: str) -> bool:
+    return _session_key(authorization) in (store.state.get("revoked_sessions") or {})
 
 
 def require_session(authorization: str = Header(default="")) -> str:
@@ -1312,6 +1325,8 @@ def require_session(authorization: str = Header(default="")) -> str:
         raise HTTPException(status_code=401, detail="세션 토큰 해석 실패")
     if payload.get("exp", 0) < time.time():
         raise HTTPException(status_code=401, detail="세션 만료")
+    if session_revoked(authorization):
+        raise HTTPException(status_code=401, detail="로그아웃한 세션입니다")
     email = payload.get("email", "").lower()
     if email not in allowed_emails() and email not in room_owner_emails():
         raise HTTPException(status_code=403, detail="허용되지 않은 계정")
@@ -2257,6 +2272,31 @@ async def auth_google(body: GoogleAuthIn):
             "room": eff_room, "owner_name": owner_display_name(eff_room, email=email)}
 
 
+class LogoutIn(BaseModel):
+    push_endpoint: str = Field(default="", max_length=2048)
+
+
+@app.post("/api/auth/logout", dependencies=[Depends(rate_limit)])
+def auth_logout(body: LogoutIn, authorization: str = Header(default=""), email: str = Depends(require_session)):
+    """이 기기의 토큰과 알림 등록만 끊는다. 같은 계정의 다른 기기는 그대로 둔다."""
+    room = room_for_identity(email)
+    now = int(time.time())
+    with store.lock:
+        _ensure_state(store.state)
+        # 토큰은 어차피 24시간 안에 만료되므로 그만큼만 기억하면 된다
+        revoked = {k: exp for k, exp in store.state["revoked_sessions"].items() if exp > now}
+        revoked[_session_key(authorization)] = now + SESSION_TTL_SECONDS
+        store.state["revoked_sessions"] = revoked
+        before = len(store.state["push_subs"])
+        if body.push_endpoint:
+            store.state["push_subs"] = [
+                s for s in store.state["push_subs"]
+                if not (normalize_room(s.get("room")) == room and s.get("endpoint") == body.push_endpoint)
+            ]
+        store.save(notify=False)
+        return {"ok": True, "push_removed": before - len(store.state["push_subs"])}
+
+
 # ---------------------------------------------------------------- 방 관리 (관리자 전용)
 # RELAY_SHARED_KEY가 관리자 키다. 방 키 원문은 발급 응답에서 한 번만 보여주고
 # 서버에는 sha256 해시만 저장한다.
@@ -2637,7 +2677,7 @@ async def chat_events(request: Request, email: str = Depends(require_session_or_
         try:
             yield f"event: ready\ndata: {json.dumps({'ok': True, 'at': now_iso()})}\n\n"
             while True:
-                if await request.is_disconnected():
+                if await request.is_disconnected() or session_revoked(request.headers.get("authorization", "")):
                     break
                 try:
                     msg = await asyncio.wait_for(q.get(), timeout=20.0)
@@ -4211,10 +4251,8 @@ def push_subscribe(body: PushSubscribeIn, email: str = Depends(require_session_o
         raise HTTPException(status_code=422, detail="올바른 Web Push 구독 형식이 아닙니다")
     with store.lock:
         _ensure_state(store.state)
-        subs = [
-            s for s in store.state["push_subs"]
-            if not (normalize_room(s.get("room")) == eff_room and s.get("endpoint") == endpoint)
-        ]
+        # 한 기기에는 마지막으로 로그인한 계정의 알림만 보낸다 (다른 방에 남은 등록도 지운다)
+        subs = [s for s in store.state["push_subs"] if s.get("endpoint") != endpoint]
         if body.mode != "off":
             subs.append({
                 "room": eff_room,
