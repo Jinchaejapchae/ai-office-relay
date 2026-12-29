@@ -243,6 +243,8 @@ def _ensure_state(state: dict) -> dict:
         state["room_policies"] = {}
     if not isinstance(state.get("room_skills"), dict):
         state["room_skills"] = {}
+    if not isinstance(state.get("room_nicknames"), dict):
+        state["room_nicknames"] = {}
     if not isinstance(state.get("deleted_artifacts"), dict):
         state["deleted_artifacts"] = {}
     state.setdefault("cleared_by_session", {})
@@ -2052,6 +2054,112 @@ def guide_downloads_hit():
         return {"ok": True, **guide_download_stats()}
 
 
+def _email_local_id(email: Optional[str]) -> str:
+    raw = str(email or "").strip()
+    if "@" not in raw or raw.startswith("api_key:"):
+        return ""
+    local = raw.split("@", 1)[0].strip()
+    local = re.sub(r"[\r\n\t]+", "", local)
+    return local[:32]
+
+
+def _sanitize_nickname(raw: Optional[str]) -> str:
+    text = " ".join(str(raw or "").split()).strip()
+    text = text.lstrip("@").strip()
+    return text[:24]
+
+
+def room_default_owner_name(room: str, email: Optional[str] = None) -> str:
+    _ensure_state(store.state)
+    r = normalize_room(room)
+    from_email = _email_local_id(email)
+    if from_email:
+        return from_email
+    entry = (store.state.get("room_nicknames") or {}).get(r)
+    if isinstance(entry, dict):
+        gid = _email_local_id(f"{entry.get('google_id') or ''}@x") if entry.get("google_id") else ""
+        if gid:
+            return gid
+    room_meta = (store.state.get("rooms") or {}).get(r)
+    if isinstance(room_meta, dict):
+        owner_em = _email_local_id(room_meta.get("owner_email"))
+        if owner_em:
+            return owner_em
+    if r == DEFAULT_ROOM:
+        allowed = sorted(allowed_emails())
+        if allowed:
+            first_id = _email_local_id(allowed[0])
+            if first_id:
+                return first_id
+    return NAMES["web"] if r == DEFAULT_ROOM else "사용자"
+
+
+def room_custom_nickname(room: str) -> str:
+    _ensure_state(store.state)
+    r = normalize_room(room)
+    entry = (store.state.get("room_nicknames") or {}).get(r)
+    if isinstance(entry, dict):
+        return _sanitize_nickname(entry.get("nickname"))
+    return ""
+
+
+def owner_display_name(room: str, email: Optional[str] = None) -> str:
+    custom = room_custom_nickname(room)
+    if custom:
+        return custom
+    return room_default_owner_name(room, email=email)
+
+
+def record_room_google_id(room: str, email: Optional[str]) -> None:
+    gid = _email_local_id(email)
+    if not gid:
+        return
+    with store.lock:
+        _ensure_state(store.state)
+        r = normalize_room(room)
+        nicks = store.state.setdefault("room_nicknames", {})
+        cur = nicks.get(r) if isinstance(nicks.get(r), dict) else {}
+        if cur.get("google_id") == gid:
+            return
+        updated = dict(cur)
+        updated["google_id"] = gid
+        updated.setdefault("nickname", "")
+        updated["updated_at"] = now_iso()
+        nicks[r] = updated
+        store.save(notify=False)
+
+
+class NicknameIn(BaseModel):
+    nickname: str = Field(default="", max_length=32)
+    room: Optional[str] = Field(default=None, max_length=32)
+
+
+@app.post("/api/chat/profile/nickname", dependencies=[Depends(rate_limit)])
+def chat_set_nickname(body: NicknameIn, email: str = Depends(require_session_or_api_key)):
+    require_owner_identity(email)
+    eff_room = room_for_identity(email, body.room)
+    nick = _sanitize_nickname(body.nickname)
+    gid = _email_local_id(email)
+    with store.lock:
+        _ensure_state(store.state)
+        nicks = store.state.setdefault("room_nicknames", {})
+        cur = nicks.get(eff_room) if isinstance(nicks.get(eff_room), dict) else {}
+        updated = dict(cur)
+        updated["nickname"] = nick
+        if gid:
+            updated["google_id"] = gid
+        updated["updated_at"] = now_iso()
+        nicks[eff_room] = updated
+        store.save()
+    return {
+        "ok": True,
+        "room": eff_room,
+        "nickname": nick,
+        "owner_name": owner_display_name(eff_room, email=email),
+        "default_name": room_default_owner_name(eff_room, email=email),
+    }
+
+
 @app.post("/api/auth/google", dependencies=[Depends(rate_limit)])
 async def auth_google(body: GoogleAuthIn):
     info = await verify_google_token(body.id_token)
@@ -2062,8 +2170,10 @@ async def auth_google(body: GoogleAuthIn):
         raise HTTPException(status_code=401, detail="이메일 미인증 계정")
     if email not in allowed_emails() and email not in room_owner_emails():
         raise HTTPException(status_code=403, detail="허용되지 않은 계정")
+    eff_room = room_for_identity(email)
+    record_room_google_id(eff_room, email)
     return {"session_token": make_session_token(email), "email": email,
-            "room": room_for_identity(email)}
+            "room": eff_room, "owner_name": owner_display_name(eff_room, email=email)}
 
 
 # ---------------------------------------------------------------- 방 관리 (관리자 전용)
@@ -2488,7 +2598,7 @@ def recent_context(limit: int = CONTEXT_LIMIT, agenda_id=None, room: Optional[st
         if i["source"] == "web":
             messages.append({
                 "id": i["id"], "reply_to": i.get("reply_to"),
-                "source": "web", "name": i.get("sender_name") or NAMES["web"],
+                "source": "web", "name": room_custom_nickname(item_room(i)) or i.get("sender_name") or NAMES["web"],
                 "at": i["created_at"], "text": i["message"],
                 "attachments": i.get("attachments", []),
             })
@@ -2577,7 +2687,12 @@ def chat_pending(
     source = enforce_agent_source(ident, source)
     target_room = agent_visible_room(ident["room"], source)
     items = [
-        {**i, "local_exec": room_local_exec_policy(item_room(i)), "active_skills": room_active_skills(item_room(i))}
+        {
+            **i,
+            "local_exec": room_local_exec_policy(item_room(i)),
+            "active_skills": room_active_skills(item_room(i)),
+            "owner_name": owner_display_name(item_room(i)),
+        }
         for i in store.state["items"]
         if i["source"] == source and i["status"] == "pending"
         and (target_room is None or item_room(i) == target_room)
@@ -2995,6 +3110,7 @@ def feed_payload(
     after_seq: Optional[int] = None,
     compact_html: bool = False,
     include_archived: bool = False,
+    identity_email: Optional[str] = None,
 ) -> dict:
     _ensure_state(store.state)
     target_room = normalize_room(room) if room is not None else None
@@ -3129,6 +3245,9 @@ def feed_payload(
             "agent_status": feed_agent_status(eff_room),
             "operator_notice": OPERATOR_NOTICE,
             "room": eff_room,
+            "owner_name": owner_display_name(eff_room, email=identity_email),
+            "owner_nickname": room_custom_nickname(eff_room),
+            "owner_default_name": room_default_owner_name(eff_room, email=identity_email),
             "local_exec": room_local_exec_policy(eff_room),
             "session_id": target_session,
             "sessions": visible_sessions(eff_room, precomputed_visible=vis_all, include_archived=include_archived),
@@ -3149,6 +3268,10 @@ def chat_feed(
     email: str = Depends(require_session_or_api_key),
 ):
     effective = room_for_identity(email, room)
+    if "@" in str(email or "") and not str(email).startswith("api_key:"):
+        cur_nick = (store.state.get("room_nicknames") or {}).get(effective)
+        if not isinstance(cur_nick, dict) or not cur_nick.get("google_id"):
+            record_room_google_id(effective, email)
     norm_sid = (
         normalize_session_id(session_id)
         if session_id is not None and session_id.strip().lower() != "all"
@@ -3171,6 +3294,7 @@ def chat_feed(
         after_seq=after_seq,
         compact_html=compact_html,
         include_archived=include_archived,
+        identity_email=email,
     )
     return JSONResponse(content=payload, headers={"ETag": etag, "Cache-Control": "no-cache"})
 
