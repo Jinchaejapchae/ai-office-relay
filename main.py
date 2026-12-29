@@ -651,6 +651,14 @@ class CloudResponder:
 cloud_responder = CloudResponder()
 
 
+from sqlite_store import SQLiteStore  # noqa: E402
+
+
+def _store_notify() -> None:
+    event_hub.notify("state")
+    cloud_responder.trigger()
+
+
 def make_store():
     database_url = env("DATABASE_URL")
     if database_url:
@@ -658,7 +666,125 @@ def make_store():
             return PostgresStore(database_url)
         except Exception as exc:  # 연결 실패 시 서비스 중단 대신 파일 폴백
             print(f"[경고] Postgres 연결 실패, 파일 저장으로 폴백: {exc}")
-    return FileStore(env("STATE_PATH", "/tmp/ai-office-state.json"))
+    state_path = env("STATE_PATH", "/tmp/ai-office-state.json")
+    backend = env("STATE_BACKEND", "").strip().lower()
+    if backend == "sqlite" or state_path.lower().endswith(".db"):
+        db_path = Path(state_path) if state_path.lower().endswith(".db") else Path(state_path).with_suffix(".db")
+        legacy_json = Path(state_path) if not state_path.lower().endswith(".db") else db_path.with_suffix(".json")
+        return SQLiteStore(
+            db_path,
+            legacy_json_path=legacy_json,
+            ensure_state_fn=_ensure_state,
+            trim_fn=_trim,
+            empty_state_fn=_empty_state,
+            on_notify=_store_notify,
+            backup_days=env_int("STATE_BACKUP_DAYS", 14),
+        )
+    return FileStore(state_path)
+
+
+HTML_ARTIFACT_OFFLOAD_RE = re.compile(
+    r"```(?:html|htm)(?:[:\s]+([^\n`]+))?\n([\s\S]*?)\n```",
+    re.IGNORECASE,
+)
+
+
+def _html_artifact_dir() -> Path:
+    base = Path(getattr(store, "path", env("STATE_PATH", "/tmp/ai-office-state.json"))).parent
+    return base / "html_artifacts"
+
+
+def save_offloaded_html(room: str, filename: str, content: str) -> dict:
+    """Persist large HTML visualization content in SQLite (or local dir fallback) for lazy loading."""
+    norm_room = normalize_room(room)
+    art_id = "ha_" + hashlib.sha256(f"{norm_room}:{filename}:{content}".encode("utf-8")).hexdigest()[:20]
+    created_at = now_iso()
+    if hasattr(store, "save_html_artifact"):
+        return store.save_html_artifact(art_id, norm_room, filename, content, created_at)
+    adir = _html_artifact_dir()
+    adir.mkdir(parents=True, exist_ok=True)
+    meta = {
+        "id": art_id,
+        "room": norm_room,
+        "filename": filename,
+        "size": len(content.encode("utf-8")),
+        "created_at": created_at,
+    }
+    (adir / f"{art_id}.html").write_text(content, encoding="utf-8")
+    (adir / f"{art_id}.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    return meta
+
+
+def load_offloaded_html(artifact_id: str) -> Optional[dict]:
+    if not re.fullmatch(r"ha_[0-9a-f]{16,32}", artifact_id or ""):
+        return None
+    if hasattr(store, "get_html_artifact"):
+        return store.get_html_artifact(artifact_id)
+    adir = _html_artifact_dir()
+    html_p = adir / f"{artifact_id}.html"
+    meta_p = adir / f"{artifact_id}.json"
+    if not html_p.is_file() or not meta_p.is_file():
+        return None
+    try:
+        meta = json.loads(meta_p.read_text(encoding="utf-8"))
+        meta["content"] = html_p.read_text(encoding="utf-8")
+        return meta
+    except Exception:
+        return None
+
+
+def offload_reply_html(item: dict) -> None:
+    """Offload large ```html:... blocks (>= threshold) into dedicated artifact store while keeping reply intact for legacy clients."""
+    reply = item.get("reply")
+    if not isinstance(reply, str) or "```" not in reply:
+        return
+    threshold = env_int("HTML_ARTIFACT_OFFLOAD_BYTES", 5000)
+    if threshold <= 0 or len(reply.encode("utf-8")) < threshold:
+        return
+    room = item_room(item)
+    offloaded: list[dict] = []
+    for idx, match in enumerate(HTML_ARTIFACT_OFFLOAD_RE.finditer(reply), 1):
+        raw_name = (match.group(1) or "").strip() or f"시각화_{idx}.html"
+        body = match.group(2) or ""
+        if len(body.encode("utf-8")) < threshold:
+            continue
+        meta = save_offloaded_html(room, raw_name, body)
+        offloaded.append({
+            "id": meta["id"],
+            "filename": meta["filename"],
+            "size": meta["size"],
+        })
+    if offloaded:
+        item["offloaded_html"] = offloaded
+
+
+def compact_item_for_feed(item: dict) -> dict:
+    """Replace offloaded large HTML code block bodies with lightweight placeholder markers when compact_html=1."""
+    offloaded = item.get("offloaded_html")
+    reply = item.get("reply")
+    if not offloaded or not isinstance(reply, str):
+        return item
+    threshold = env_int("HTML_ARTIFACT_OFFLOAD_BYTES", 5000)
+    by_name = {entry.get("filename"): entry for entry in offloaded if isinstance(entry, dict)}
+    idx_counter = [0]
+
+    def _sub(match: re.Match) -> str:
+        idx_counter[0] += 1
+        raw_name = (match.group(1) or "").strip() or f"시각화_{idx_counter[0]}.html"
+        body = match.group(2) or ""
+        if len(body.encode("utf-8")) < threshold:
+            return match.group(0)
+        entry = by_name.get(raw_name) or (offloaded[idx_counter[0] - 1] if idx_counter[0] - 1 < len(offloaded) else None)
+        if not entry:
+            return match.group(0)
+        return f"```html:{raw_name}\n<!-- ai-office-html-artifact:{entry['id']} -->\n```"
+
+    compacted = HTML_ARTIFACT_OFFLOAD_RE.sub(_sub, reply)
+    if compacted == reply:
+        return item
+    copy = dict(item)
+    copy["reply"] = compacted
+    return copy
 
 
 store = make_store()
@@ -1578,7 +1704,45 @@ def ensure_room_sessions(room: str) -> list[dict]:
     return sessions
 
 
-def visible_sessions(room: str, precomputed_visible: Optional[list[dict]] = None) -> list[dict]:
+def _is_session_auto_archived(sess: dict, now_dt: datetime, archive_days: int) -> bool:
+    sid = normalize_session_id(sess.get("id"))
+    if sid == DEFAULT_SESSION_ID:
+        return False
+    if sess.get("archived") is True:
+        return True
+    if sess.get("archived") is False:
+        return False
+    if archive_days <= 0:
+        return False
+    raw_ts = sess.get("updated_at") or sess.get("created_at") or ""
+    if not raw_ts:
+        return False
+    try:
+        dt = datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (now_dt - dt) > timedelta(days=archive_days)
+    except ValueError:
+        return False
+
+
+def count_archived_sessions(room: str) -> int:
+    r = normalize_room(room)
+    sessions = ensure_room_sessions(r)
+    archive_days = env_int("SESSION_ARCHIVE_DAYS", 30)
+    now_dt = datetime.now(timezone.utc)
+    return sum(
+        1 for sess in sessions
+        if not sess.get("hidden") and _is_session_auto_archived(sess, now_dt, archive_days)
+    )
+
+
+def visible_sessions(
+    room: str,
+    precomputed_visible: Optional[list[dict]] = None,
+    *,
+    include_archived: bool = False,
+) -> list[dict]:
     r = normalize_room(room)
     sessions = ensure_room_sessions(r)
     # 모든 세션이 숨겨져 있으면 기본 회의실을 빈 상태로 복구
@@ -1602,9 +1766,14 @@ def visible_sessions(room: str, precomputed_visible: Optional[list[dict]] = None
     for i in source_items:
         if item_room(i) == r and not i.get("passed"):
             counts[item_session_id(i)] += 1
+    archive_days = env_int("SESSION_ARCHIVE_DAYS", 30)
+    now_dt = datetime.now(timezone.utc)
     out = []
     for sess in sessions:
         if sess.get("hidden"):
+            continue
+        archived = _is_session_auto_archived(sess, now_dt, archive_days)
+        if archived and not include_archived:
             continue
         sid = normalize_session_id(sess.get("id"))
         out.append({
@@ -1613,6 +1782,7 @@ def visible_sessions(room: str, precomputed_visible: Optional[list[dict]] = None
             "created_at": sess.get("created_at") or now_iso(),
             "updated_at": sess.get("updated_at") or sess.get("created_at") or now_iso(),
             "message_count": counts.get(sid, 0),
+            "archived": archived,
         })
     # Keep default first, others sorted by updated_at descending
     default_list = [x for x in out if x["id"] == DEFAULT_SESSION_ID]
@@ -1631,6 +1801,8 @@ def touch_session(room: str, session_id: str, first_message: Optional[str] = Non
         target = {"id": sid, "title": title, "created_at": ts, "updated_at": ts, "hidden": False}
         sessions.append(target)
     target["hidden"] = False
+    if target.get("archived"):
+        target["archived"] = False
     target["updated_at"] = ts
     if first_message and sid != DEFAULT_SESSION_ID and target.get("title") in ("새 세션", "새 대화", ""):
         clean = " ".join(first_message.split())
@@ -2511,6 +2683,7 @@ def _free_reply(body: ReplyIn, item: dict, meeting: dict) -> dict:
     item["status"] = "done"
     item["reply"] = body.reply
     item["replied_at"] = now_iso()
+    offload_reply_html(item)
     touch_display(item)
     if source in queue:
         queue.remove(source)
@@ -2640,6 +2813,7 @@ def chat_reply(body: ReplyIn, ident: dict = Depends(require_agent_identity)):
         item["status"] = "done"
         item["reply"] = body.reply
         item["replied_at"] = now_iso()
+        offload_reply_html(item)
         touch_display(item)
 
         repeated = is_repeated_reply(item["source"], body.reply or "", item["id"], room=item_room(item))
@@ -2796,6 +2970,7 @@ def chat_cancel(body: CancelIn, email: str = Depends(require_session_or_api_key)
             item["passed"] = True
             item["cancelled"] = True
             item["replied_at"] = now_iso()
+            touch_display(item)
             cancelled_ids.append(item["id"])
             mid = item.get("meeting_id")
             if mid and mid in store.state["meetings"]:
@@ -2810,7 +2985,17 @@ def chat_cancel(body: CancelIn, email: str = Depends(require_session_or_api_key)
     return {"ok": True, "cancelled": len(cancelled_ids), "ids": cancelled_ids}
 
 
-def feed_payload(agent: bool = False, room: Optional[str] = None, session_id: Optional[str] = None) -> dict:
+def feed_payload(
+    agent: bool = False,
+    room: Optional[str] = None,
+    session_id: Optional[str] = None,
+    *,
+    limit: Optional[int] = None,
+    before_seq: Optional[int] = None,
+    after_seq: Optional[int] = None,
+    compact_html: bool = False,
+    include_archived: bool = False,
+) -> dict:
     _ensure_state(store.state)
     target_room = normalize_room(room) if room is not None else None
     target_session = (
@@ -2886,7 +3071,43 @@ def feed_payload(agent: bool = False, room: Optional[str] = None, session_id: Op
         for m in meetings.values() if m["ended"] and (
             agent or m.get("seq", 0) >= store.state.get("cleared_before_seq", 0))
     ]
-    return {"items": shown_items, "active_meetings": active,
+    total_session_items = len(shown_items)
+    has_more = False
+    is_delta = False
+    eff_limit = max(1, min(int(limit), 500)) if limit is not None else None
+
+    if after_seq is not None:
+        is_delta = True
+        a_seq = int(after_seq)
+        page_items = [
+            i for i in shown_items
+            if int(i.get("seq") or 0) > a_seq
+            or int(i.get("display_seq") or 0) > a_seq
+            or i.get("status") == "pending"
+        ]
+    elif before_seq is not None:
+        b_seq = int(before_seq)
+        older = [i for i in shown_items if int(i.get("seq") or 0) < b_seq]
+        take = eff_limit or 50
+        has_more = len(older) > take
+        page_items = older[-take:]
+    elif eff_limit is not None:
+        has_more = len(shown_items) > eff_limit
+        page_items = shown_items[-eff_limit:]
+    else:
+        page_items = shown_items
+
+    if compact_html:
+        page_items = [compact_item_for_feed(i) for i in page_items]
+
+    oldest_seq = min((int(i.get("seq") or 0) for i in page_items), default=None)
+    newest_seq = max(
+        (max(int(i.get("seq") or 0), int(i.get("display_seq") or 0)) for i in shown_items),
+        default=(int(store.state.get("next_seq", 1)) - 1),
+    )
+
+    eff_room = target_room or DEFAULT_ROOM
+    return {"items": page_items, "active_meetings": active,
             "latest_conclusion": latest_conclusion,
             "ended_meetings": ended[-5:],
             "agendas": visible_agendas(target_room),
@@ -2900,19 +3121,30 @@ def feed_payload(agent: bool = False, room: Optional[str] = None, session_id: Op
             "total_items": (sum(1 for i in all_items
                                 if item_room(i) == target_room)
                             if target_room is not None else len(all_items)),
-            "agent_status": feed_agent_status(target_room or DEFAULT_ROOM),
+            "total_session_items": total_session_items,
+            "has_more": has_more,
+            "oldest_seq": oldest_seq,
+            "newest_seq": newest_seq,
+            "delta": is_delta,
+            "agent_status": feed_agent_status(eff_room),
             "operator_notice": OPERATOR_NOTICE,
-            "room": target_room or DEFAULT_ROOM,
-            "local_exec": room_local_exec_policy(target_room or DEFAULT_ROOM),
+            "room": eff_room,
+            "local_exec": room_local_exec_policy(eff_room),
             "session_id": target_session,
-            "sessions": visible_sessions(target_room or DEFAULT_ROOM, precomputed_visible=vis_all),
-            "deleted_artifacts": list((store.state.get("deleted_artifacts") or {}).get(target_room or DEFAULT_ROOM, []))}
+            "sessions": visible_sessions(eff_room, precomputed_visible=vis_all, include_archived=include_archived),
+            "archived_sessions_count": count_archived_sessions(eff_room),
+            "deleted_artifacts": list((store.state.get("deleted_artifacts") or {}).get(eff_room, []))}
 
 
 @app.get("/api/chat/feed", dependencies=[Depends(rate_limit)])
 def chat_feed(
     room: Optional[str] = None,
     session_id: Optional[str] = None,
+    limit: Optional[int] = None,
+    before_seq: Optional[int] = None,
+    after_seq: Optional[int] = None,
+    compact_html: bool = False,
+    include_archived: bool = False,
     if_none_match: Optional[str] = Header(default=None),
     email: str = Depends(require_session_or_api_key),
 ):
@@ -2923,12 +3155,81 @@ def chat_feed(
         else "all"
     )
     ver = getattr(store, "version", 0)
-    # 접속한 비서가 바뀌면 대화가 그대로여도 새로 내려준다
-    etag = f'W/"{effective}:{norm_sid}:{ver}:{"+".join(online_agents(effective))}"'
+    # 접속한 비서가 바뀌거나 커서·옵션이 다르면 대화가 그대로여도 새로 내려준다
+    etag = (
+        f'W/"{effective}:{norm_sid}:{ver}:{"+".join(online_agents(effective))}:'
+        f'{limit or ""}:{before_seq or ""}:{after_seq or ""}:'
+        f'{int(compact_html)}:{int(include_archived)}"'
+    )
     if if_none_match and if_none_match.strip() == etag:
         return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
-    payload = feed_payload(room=effective, session_id=session_id)
+    payload = feed_payload(
+        room=effective,
+        session_id=session_id,
+        limit=limit,
+        before_seq=before_seq,
+        after_seq=after_seq,
+        compact_html=compact_html,
+        include_archived=include_archived,
+    )
     return JSONResponse(content=payload, headers={"ETag": etag, "Cache-Control": "no-cache"})
+
+
+class SessionArchiveIn(BaseModel):
+    id: str = Field(min_length=1, max_length=64)
+    archived: bool = True
+    room: Optional[str] = Field(default=None, max_length=32)
+
+
+@app.post("/api/chat/sessions/archive", dependencies=[Depends(rate_limit)])
+def chat_archive_session(body: SessionArchiveIn, email: str = Depends(require_session_or_api_key)):
+    require_owner_identity(email)
+    effective = room_for_identity(email, body.room)
+    sid = normalize_session_id(body.id)
+    if sid == DEFAULT_SESSION_ID and body.archived:
+        raise HTTPException(status_code=400, detail="기본 회의실은 보관할 수 없습니다")
+    with store.lock:
+        sessions = ensure_room_sessions(effective)
+        target = next((x for x in sessions if normalize_session_id(x.get("id")) == sid and not x.get("hidden")), None)
+        if target is None:
+            raise HTTPException(status_code=404, detail="세션을 찾을 수 없습니다")
+        target["archived"] = bool(body.archived)
+        target["updated_at"] = now_iso()
+        store.save()
+        out = visible_sessions(effective, include_archived=False)
+        arch_cnt = count_archived_sessions(effective)
+    return {
+        "ok": True,
+        "room": effective,
+        "id": sid,
+        "archived": bool(body.archived),
+        "sessions": out,
+        "archived_sessions_count": arch_cnt,
+    }
+
+
+@app.get("/api/chat/html-artifact/{artifact_id}", dependencies=[Depends(rate_limit)])
+def get_html_artifact(
+    artifact_id: str,
+    email: str = Depends(require_session_or_api_key),
+):
+    """Lazy-load an offloaded HTML visualization block with strict room isolation."""
+    locked = identity_locked_room(email)
+    record = load_offloaded_html(artifact_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="시각화 아티팩트를 찾을 수 없습니다")
+    if locked is not None and normalize_room(record.get("room")) != locked:
+        raise HTTPException(status_code=403, detail="다른 방의 시각화 아티팩트입니다")
+    return JSONResponse(
+        content={
+            "ok": True,
+            "id": record["id"],
+            "filename": record["filename"],
+            "size": record["size"],
+            "content": record["content"],
+        },
+        headers={"Cache-Control": "private, max-age=86400"},
+    )
 
 
 @app.get("/api/chat/sessions", dependencies=[Depends(rate_limit)])
