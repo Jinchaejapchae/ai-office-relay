@@ -117,3 +117,16 @@ pytest -q
 ## 비서 연결
 
 토큰 절약 폴링 방식은 [docs/agent-polling.md](docs/agent-polling.md) 참조.
+
+## 보안 설정 (2026-12 추가)
+
+- `RELAY_ADMIN_KEY`: 넣으면 방 만들기·키 교체·비서 키 발급·앱 업데이트 올리기가 이 키로만 된다.
+  `RELAY_SHARED_KEY`는 대화 기능만 그대로 쓴다. 비우면 예전처럼 공용 키가 관리자 키다.
+- `SESSION_SECRET`: 로그인 토큰 서명 키. 없으면 공용 키로 서명해서, 공용 키를 가진 쪽이
+  아무 계정의 로그인 토큰을 만들 수 있다. 넣으면 기존 로그인과 예전 첨부 링크가 한 번 끊긴다.
+- 기본 방(`lee`)도 비서별 키를 받을 수 있다.
+  `POST /api/admin/rooms/lee/agent-keys {"source": "claude"}` → 그 비서 이름으로만 말할 수 있는 키.
+  `DELETE /api/admin/rooms/lee/agent-keys/claude` → 그 키만 끊기.
+  `POST /api/admin/rooms/lee/rotate-key {"role": "owner"}` → 사람 전용 키.
+- `/docs`, `/openapi.json`은 기본으로 꺼져 있다(`ENABLE_API_DOCS=1`로 켬).
+- 이미지·영상 첨부도 주소를 직접 열면 sandbox CSP가 붙어 SVG 안 스크립트가 돌지 않는다.
