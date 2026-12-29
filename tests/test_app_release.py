@@ -99,3 +99,37 @@ def test_mac_release_upload_latest_download_and_auth(monkeypatch, tmp_path):
         r_dl = client.get("/api/app/mac/download", headers=hdr)
         assert r_dl.status_code == 200
         assert r_dl.content == zip_bytes
+
+
+def test_windows_and_android_releases_are_separate_and_checked(monkeypatch, tmp_path):
+    client = _make_client(monkeypatch, tmp_path)
+    hdr = {"X-API-Key": "test-admin-key-123456"}
+    apk = io.BytesIO()
+    with zipfile.ZipFile(apk, "w") as zf:
+        zf.writestr("AndroidManifest.xml", b"x")
+        zf.writestr("classes.dex", b"dex")
+    files = {"windows": b"MZ" + b"\0" * 64, "android": apk.getvalue(), "mac": _make_fake_app_zip()}
+
+    def upload(platform, raw):
+        return client.post(f"/api/admin/app-release/{platform}", data={"version": "1.0"},
+                           files={"file": ("f", io.BytesIO(raw))}, headers=hdr)
+
+    for platform in files:
+        for other, raw in files.items():
+            if other != platform:
+                assert upload(platform, raw).status_code == 422, (platform, other)
+    assert client.get("/api/app/windows/latest", headers=hdr).json() == {"available": False}
+    assert client.get("/api/app/windows/download", headers=hdr).status_code == 404
+
+    for platform, raw in files.items():
+        assert upload(platform, raw).status_code == 200
+    for platform, raw in files.items():
+        assert client.get(f"/api/app/{platform}/download").status_code == 401
+        latest = client.get(f"/api/app/{platform}/latest", headers=hdr).json()
+        assert latest["sha256"] == hashlib.sha256(raw).hexdigest()
+        got = client.get(latest["download_path"], headers=hdr)
+        assert got.content == raw
+        assert latest["filename"] in got.headers["content-disposition"]
+
+    assert upload("linux", b"MZ").status_code == 422
+    assert client.get("/api/app/..%2Fmac/latest", headers=hdr).status_code in (404, 422)
