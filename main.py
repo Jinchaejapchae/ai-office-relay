@@ -290,7 +290,9 @@ def _ensure_state(state: dict) -> dict:
             item.setdefault("attachments", [])
             item.setdefault("session_id", DEFAULT_SESSION_ID)
             next_seq = max(next_seq, item["display_seq"] + 1, item["seq"] + 1)
-        state["next_seq"] = next_seq
+        # 피드는 잠금 없이 여기로 온다. 훑는 사이 다른 요청이 올린 번호를 낮추면 같은 번호가 두 번 나간다.
+        if next_seq > (state.get("next_seq") or 0):
+            state["next_seq"] = next_seq
         _ensured_items = (items, count)
     for agenda in state["agendas"]:
         agenda.setdefault("status", "waiting")
@@ -1891,8 +1893,8 @@ def touch_display(item: dict) -> None:
 
 
 def mark_changed(item: dict) -> None:
-    """바뀐 항목을 증분 피드(after_seq)로 받는 화면에도 내려보낸다. 비운 항목은 되살리지 않는다."""
-    if is_visible(item):
+    """바뀐 항목을 증분 피드(after_seq)로 받는 화면에도 내려보낸다. 비운 항목은 되살리지 않는다(안건 대화는 비워도 보인다)."""
+    if is_visible(item) or item.get("agenda_id"):
         touch_display(item)
 
 
@@ -3345,7 +3347,8 @@ def chat_feed(
     effective = room_for_identity(email, room)
     if "@" in str(email or "") and not str(email).startswith("api_key:"):
         cur_nick = (store.state.get("room_nicknames") or {}).get(effective)
-        if not isinstance(cur_nick, dict) or not cur_nick.get("google_id"):
+        gid = _email_local_id(room_owner_email(effective, email))
+        if gid and (not isinstance(cur_nick, dict) or cur_nick.get("google_id") != gid):
             record_room_google_id(effective, email)
     norm_sid = (
         normalize_session_id(session_id)

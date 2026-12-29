@@ -260,3 +260,36 @@ def test_long_ids_are_not_kept_in_memory():
     assert main._clean_short_id.cache_info().currsize == 0
     assert main.normalize_room(" Wife! ") == "wife" and main.normalize_room(None) == main.DEFAULT_ROOM
     assert main._clean_short_id.cache_info().currsize == 2
+
+
+def test_scan_never_lowers_a_number_taken_meanwhile():
+    state = main._empty_state()
+
+    class Late(dict):
+        def setdefault(self, key, default=None):
+            state["next_seq"] = 50  # another request takes numbers while the list is being scanned
+            return super().setdefault(key, default)
+
+    state["items"] = [Late(id="a", seq=1, display_seq=1)]
+    state["next_seq"] = 2
+    main._ensure_state(state)
+    assert state["next_seq"] == 50
+
+
+def test_ended_agenda_meeting_reaches_delta_feed_after_a_clear(client):
+    agenda = client.post("/api/chat/agenda", headers=ADMIN, json={"title": "안건"}).json()
+    aid = (agenda.get("agenda") or agenda)["id"]
+    meeting = client.post("/api/chat/send", headers=ADMIN, json={
+        "message": "시작", "participants": ["claude"], "agenda_id": aid}).json()["meeting_id"]
+    client.post("/api/chat/clear?session_id=default", headers=ADMIN)
+    seq = feed(client)["newest_seq"]
+    client.post("/api/chat/end", headers=ADMIN, json={"meeting_id": meeting})
+    assert "claude" in [i["source"] for i in feed(client, after_seq=seq)["items"] if i["status"] == "done"]
+
+
+def test_owner_visit_repairs_a_wrong_saved_name(client, monkeypatch):
+    monkeypatch.setenv("ROOM_BY_EMAIL", "guest@example.com:alice")
+    main.store.state["room_nicknames"]["alice"] = {"google_id": "boss", "nickname": ""}
+    guest = {"Authorization": f"Bearer {main.make_session_token('guest@example.com')}"}
+    client.get("/api/chat/feed", headers=guest)
+    assert main.owner_display_name("alice") == "guest"
