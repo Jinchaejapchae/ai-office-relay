@@ -13,6 +13,7 @@ Designed for low-RAM hosts (e.g. 1 GB Oracle Free Tier):
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import json
 import os
@@ -29,10 +30,16 @@ def _kst_day() -> str:
     return datetime.now(timezone(timedelta(hours=9))).strftime("%Y-%m-%d")
 
 
-def _item_sig(item: dict) -> str:
-    """Fast deterministic fingerprint for dirty-row tracking without full-DB rewrites."""
-    raw = json.dumps(item, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return hashlib.blake2b(raw.encode("utf-8"), digest_size=12).hexdigest()
+# json.dumps() with options builds a new encoder every call; one shared encoder is faster on every save.
+_encode = json.JSONEncoder(ensure_ascii=False, separators=(",", ":")).encode
+
+
+def _snapshot(item: dict) -> dict:
+    """What a stored row looked like. Comparing with it is far cheaper than encoding every message on each save.
+
+    Lists and dicts are copied because callers change them in place; texts are shared, so this costs little memory.
+    """
+    return {k: copy.deepcopy(v) if isinstance(v, (list, dict)) else v for k, v in item.items()}
 
 
 class SQLiteStore:
@@ -63,7 +70,7 @@ class SQLiteStore:
         self.version = 1
         self._backup_day = ""
         self._backup_retry_at = 0.0
-        self._saved_item_sigs: dict[str, str] = {}
+        self._saved_items: dict[str, dict] = {}
         self._saved_meta_sig: str = ""
         self._conn: Optional[sqlite3.Connection] = None
 
@@ -85,7 +92,7 @@ class SQLiteStore:
             return
         self.close()
         self._db_path = p
-        self._saved_item_sigs.clear()
+        self._saved_items.clear()
         self._saved_meta_sig = ""
         self._backup_day = ""
         self._init_db()
@@ -104,6 +111,14 @@ class SQLiteStore:
         if self._conn is not None:
             return self._conn
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        # SQLite gives -wal and -shm the mode of the main file, so make it private before opening.
+        with contextlib.suppress(OSError):
+            os.close(os.open(self._db_path, os.O_CREAT | os.O_RDWR, 0o600))
+        for private in (self._db_path, *(Path(f"{self._db_path}{ext}") for ext in ("-wal", "-shm")),
+                        self._legacy_json_path):
+            if private is not None:
+                with contextlib.suppress(OSError):
+                    private.chmod(0o600)
         conn = sqlite3.connect(str(self._db_path), timeout=10.0, check_same_thread=False)
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
@@ -150,8 +165,17 @@ class SQLiteStore:
             """
         )
         conn.commit()
-        with contextlib.suppress(OSError):
-            self._db_path.chmod(0o600)
+
+    def _stop(self, why: str) -> RuntimeError:
+        """Starting empty (or partly empty) would let the next save overwrite what is left."""
+        backups = self._backups(".db")
+        hint = f"최근 백업: {backups[-1]}" if backups else "백업 없음"
+        return RuntimeError(
+            f"대화 저장 파일을 읽을 수 없어 시작을 멈췄습니다: {self._db_path} ({why}). {hint}. "
+            f"먼저 서비스를 멈추고(stop), {self._db_path.name}과 -wal, -shm 파일을 다른 곳으로 옮기고 "
+            f"백업을 {self._db_path}로 복사한 뒤 시작하세요. "
+            f"빈 방으로 새로 시작하려면 {self.backup_dir} 폴더도 옮기세요."
+        )
 
     def _load_or_migrate(self) -> None:
         conn = self._connect()
@@ -161,19 +185,28 @@ class SQLiteStore:
         if meta_rows or item_rows:
             loaded = self._empty_state()
             for k, v in meta_rows:
-                with contextlib.suppress(json.JSONDecodeError):
+                try:
                     loaded[k] = json.loads(v)
+                except ValueError as exc:  # room keys live here: never drop one silently
+                    raise self._stop(f"meta '{k}': {exc}") from exc
             items_list: list[dict] = []
             for (payload_txt,) in item_rows:
-                with contextlib.suppress(json.JSONDecodeError):
+                try:
                     obj = json.loads(payload_txt)
-                    if isinstance(obj, dict) and obj.get("id"):
-                        items_list.append(obj)
-                        self._saved_item_sigs[str(obj["id"])] = _item_sig(obj)
+                except ValueError as exc:  # one bad message stays in the table and is only left out of view
+                    print(f"[경고] 읽을 수 없는 대화 1건을 건너뜁니다: {exc}", flush=True)
+                    continue
+                if isinstance(obj, dict) and obj.get("id"):
+                    items_list.append(obj)
+                    self._saved_items[str(obj["id"])] = _snapshot(obj)
             loaded["items"] = items_list
             self._ensure_state(loaded)
             self.state = loaded
             return
+
+        # An empty database next to its own backups means the file was lost, not that this is a new office.
+        if self._backups(".db"):
+            raise self._stop("대화가 비어 있는데 백업이 있음")
 
         # Auto-migrate legacy state.json if present and readable
         legacy = self._legacy_json_path
@@ -195,10 +228,19 @@ class SQLiteStore:
                         flush=True,
                     )
                     return
+                raise ValueError("형식이 다름")
             except Exception as exc:
-                print(f"[경고] 기존 state.json 마이그레이션 실패(빈 SQLite로 시작): {exc}", flush=True)
+                raise RuntimeError(
+                    f"기존 대화 파일을 옮기지 못해 시작을 멈췄습니다: {legacy} ({exc}). "
+                    f"백업: {self.backup_dir}. 백업을 {legacy}로 복사하거나, 새로 시작하려면 파일을 다른 곳으로 옮기세요."
+                ) from exc
 
         self._ensure_state(self.state)
+
+    def _backups(self, *suffixes: str) -> list[Path]:
+        """Daily backups, oldest first. The .json ones were made before the move to SQLite."""
+        found = [p for ext in suffixes for p in self.backup_dir.glob(f"{self._db_path.stem}-????-??-??{ext}")]
+        return sorted(found, key=lambda p: p.stem)
 
     def _backup_daily(self) -> None:
         today = _kst_day()
@@ -220,10 +262,12 @@ class SQLiteStore:
                 with contextlib.suppress(OSError):
                     tmp.chmod(0o600)
                 tmp.replace(target)
-                backups = sorted(self.backup_dir.glob(f"{self._db_path.stem}-*.db"))
-                for old in backups[:-self._backup_days]:
-                    with contextlib.suppress(OSError):
-                        old.unlink()
+                backups = self._backups(".db", ".json")
+                keep = set(sorted({b.stem for b in backups})[-self._backup_days:])
+                for old in backups:
+                    if old.stem not in keep:
+                        with contextlib.suppress(OSError):
+                            old.unlink()
             self._backup_day = today
         except Exception as exc:
             self._backup_retry_at = time.time() + 3600
@@ -239,16 +283,18 @@ class SQLiteStore:
         items = self.state.get("items") or []
         cur_ids: set[str] = set()
         upserts: list[tuple[str, str, str, int, int, str, str, str]] = []
-        new_sigs: dict[str, str] = {}
+        saved: dict[str, dict] = {}
 
         for it in items:
             if not isinstance(it, dict) or not it.get("id"):
                 continue
             iid = str(it["id"])
             cur_ids.add(iid)
-            sig = _item_sig(it)
-            new_sigs[iid] = sig
-            if self._saved_item_sigs.get(iid) != sig:
+            before = self._saved_items.get(iid)
+            if before == it:
+                saved[iid] = before
+            else:
+                saved[iid] = _snapshot(it)
                 upserts.append((
                     iid,
                     str(it.get("room") or "lee").strip().lower() or "lee",
@@ -257,10 +303,10 @@ class SQLiteStore:
                     int(it.get("display_seq") or it.get("seq") or 0),
                     str(it.get("status") or "done"),
                     str(it.get("kind") or "chat"),
-                    json.dumps(it, ensure_ascii=False, separators=(",", ":")),
+                    _encode(it),
                 ))
 
-        removed = [old_id for old_id in self._saved_item_sigs if old_id not in cur_ids]
+        removed = [old_id for old_id in self._saved_items if old_id not in cur_ids]
 
         meta_dict = {k: v for k, v in self.state.items() if k != "items"}
         meta_json_map = {k: json.dumps(v, ensure_ascii=False, separators=(",", ":")) for k, v in meta_dict.items()}
@@ -272,6 +318,7 @@ class SQLiteStore:
         with conn:
             if removed:
                 conn.executemany("DELETE FROM items WHERE id = ?", [(rid,) for rid in removed])
+                self._drop_unused_artifacts(conn, items)
             if upserts:
                 conn.executemany(
                     "INSERT OR REPLACE INTO items "
@@ -285,7 +332,7 @@ class SQLiteStore:
                     list(meta_json_map.items()),
                 )
 
-        self._saved_item_sigs = new_sigs
+        self._saved_items = saved
         self._saved_meta_sig = meta_sig
         self._backup_daily()
 
@@ -295,6 +342,14 @@ class SQLiteStore:
                 self._on_notify()
 
     # ---- Stage 4: Offloaded HTML Artifact Storage ----
+
+    @staticmethod
+    def _drop_unused_artifacts(conn: sqlite3.Connection, items: list[dict]) -> None:
+        """Old messages were trimmed: drop the HTML copies that no remaining message points to."""
+        used = {str(entry.get("id")) for it in items if isinstance(it, dict)
+                for entry in (it.get("offloaded_html") or []) if isinstance(entry, dict)}
+        stored = [row[0] for row in conn.execute("SELECT id FROM html_artifacts")]
+        conn.executemany("DELETE FROM html_artifacts WHERE id = ?", [(a,) for a in stored if a not in used])
 
     def save_html_artifact(
         self,

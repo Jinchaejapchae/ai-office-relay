@@ -32,7 +32,7 @@ def test_a2a_agent_card_public_discovery_and_no_secrets(tmp_path: Path, monkeypa
         card = resp.json()
         assert card["name"] == "AI Office Multi-Agent Relay"
         assert card["url"].endswith("/a2a")
-        assert card["capabilities"]["streaming"] is True
+        assert card["capabilities"]["streaming"] is False  # /a2a has no message/stream
         assert any(s["id"] == "grounded-doc-extract" for s in card["skills"])
         dumped = json.dumps(card)
         assert "test-shared-key" not in dumped
