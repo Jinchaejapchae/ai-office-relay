@@ -4568,6 +4568,15 @@ CURATED_SKILLS_CATALOG: list[dict] = [
         "instructions": "HTML/UI/시각화 결과물을 만들 때는 뻔한 기본 템플릿을 피하고, 명확한 시각적 계층·여백·다크/라이트 대응·반응형 레이아웃·인터랙티브 컨트롤을 갖춘 단일 파일 ```html:제목.html 코드블록으로 제공한다.",
     },
     {
+        "id": "skill-flow-nano-banana",
+        "kind": "skill",
+        "category": "디자인 · UI",
+        "name": "Google Flow · Nano Banana 3 프롬프트 팩",
+        "description": "구글 Flow·나노바나나3 전용 복붙 프롬프트 팩(투명 PNG·레이어 SVG·HEX·배치 변형)",
+        "source_url": "https://cloud.google.com/blog/products/ai-machine-learning/ultimate-prompting-guide-for-nano-banana",
+        "instructions": "Google Flow·Nano Banana 3 프롬프트 요청에는 (1) 영어 완성 프롬프트 3~6종(피사체·구도·광원·재질·카메라·따옴표 정확 텍스트·HEX 색상·출력 형식[표준/투명 PNG/레이어 분해/편집 가능 SVG] 명시)과 (2) Flow 권장 설정(비율·초안 1K/2K→최종 4K/8K·텍스트/레이어는 High Thinking)을 정리하고, (3) 3종 이상이면 카드별 원클릭 복사 버튼이 달린 ```html:Flow_프롬프트팩.html 코드블록으로 제공한다. 수정 요청은 1턴 1변경 + 유지 조건(keep clause)을 포함하며, 구글 계정 자동화·브라우저 봇은 절대 쓰지 않는다.",
+    },
+    {
         "id": "skill-docs-report",
         "kind": "skill",
         "category": "문서 · 기획",
