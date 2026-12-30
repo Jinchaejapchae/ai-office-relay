@@ -132,3 +132,34 @@ def test_parse_github_skill_urls_rejects_non_github():
             raise AssertionError(f"Should reject {bad}")
         except main.HTTPException as exc:
             assert exc.status_code == 422
+
+
+def test_flow_nano_banana_curated_skill_and_prompt_budget(monkeypatch, tmp_path):
+    client = _make_client(monkeypatch, tmp_path)
+    admin_hdr = {"X-API-Key": "test-admin-key-123456"}
+
+    catalog = client.get("/api/chat/skills", headers=admin_hdr).json()["catalog"]
+    flow_skill = next((item for item in catalog if item["id"] == "skill-flow-nano-banana"), None)
+    assert flow_skill is not None
+    assert flow_skill["kind"] == "skill"
+    assert len(flow_skill["instructions"]) <= 500
+    assert "Nano Banana 3" in flow_skill["instructions"]
+    assert "브라우저 봇" in flow_skill["instructions"]
+
+    r_inst = client.post(
+        "/api/chat/skills/install",
+        json={"catalog_id": "skill-flow-nano-banana"},
+        headers=admin_hdr,
+    )
+    assert r_inst.status_code == 200, r_inst.text
+    assert r_inst.json()["skill"]["id"] == "skill-flow-nano-banana"
+
+    send_r = client.post(
+        "/api/chat/send",
+        json={"message": "@안티그래비티 Flow 프롬프트 팩 만들어줘", "participants": ["antigravity"], "mode": "free", "mention_only": True},
+        headers=admin_hdr,
+    )
+    assert send_r.status_code == 200
+    pend = client.get("/api/chat/pending?source=antigravity", headers=admin_hdr).json()["items"]
+    assert any(sk["id"] == "skill-flow-nano-banana" for sk in pend[0].get("active_skills", []))
+
