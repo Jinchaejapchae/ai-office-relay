@@ -241,7 +241,7 @@ def now_iso() -> str:
 
 def _empty_state() -> dict:
     return {"items": [], "meetings": {}, "agendas": [], "rooms": {},
-            "agent_status": {},
+            "agent_status": {}, "agent_usage": {},
             "cleared_before_seq": 0, "cleared_at": None, "next_seq": 1,
             "guide_downloads": {"total": 0, "days": {}}}
 
@@ -269,6 +269,9 @@ def _ensure_state(state: dict) -> dict:
     # 비서 상태: {room: {source: {status, reset_at, updated_at}}}
     if not isinstance(state.get("agent_status"), dict):
         state["agent_status"] = {}
+    # 모델 사용량: {room: {source: {today, this_month, limits, limits_at, updated_at}}}
+    if not isinstance(state.get("agent_usage"), dict):
+        state["agent_usage"] = {}
     state.setdefault("sessions_by_room", {})
     if not isinstance(state.get("push_subs"), list):
         state["push_subs"] = []
@@ -1317,6 +1320,47 @@ def feed_agent_status(room: str) -> dict:
     return status
 
 
+def _usage_iso(value: Optional[str]) -> Optional[str]:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).isoformat()
+
+
+USAGE_STALE_SECONDS = 36 * 3600
+
+
+def feed_agent_usage(room: str) -> dict:
+    """화면용 모델 사용량. 하루 반 넘게 보고가 없던 것과 초기화 시각이 지난 한도는 뺀다."""
+    _ensure_state(store.state)
+    now = datetime.now(timezone.utc)
+    out = {}
+    for source, entry in (store.state["agent_usage"].get(normalize_room(room)) or {}).items():
+        try:
+            updated = datetime.fromisoformat(entry.get("updated_at") or "")
+        except ValueError:
+            continue
+        if (now - updated).total_seconds() > USAGE_STALE_SECONDS:
+            continue
+        limits = []
+        for lim in entry.get("limits") or []:
+            reset = lim.get("resets_at")
+            if reset:
+                try:
+                    if datetime.fromisoformat(reset) <= now:
+                        continue
+                except ValueError:
+                    continue
+            limits.append(lim)
+        out[source] = {**entry, "limits": limits}
+    return out
+
+
 def set_agent_status(room: str, source: str, status: str,
                      reset_at: Optional[str] = None) -> dict:
     """비서 상태 기록. 한도 소진으로 새로 바뀌면 방에 고정 문구로 한 번 안내한다.
@@ -1650,6 +1694,27 @@ class AgentStatusIn(BaseModel):
     source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori", "antigravity"]
     status: Literal["ok", "quota_exceeded", "offline"] = "ok"
     reset_at: Optional[str] = Field(default=None, max_length=64)
+
+
+class UsageCountsIn(BaseModel):
+    calls: int = Field(default=0, ge=0, le=10_000_000)
+    input_tokens: int = Field(default=0, ge=0, le=10**12)
+    output_tokens: int = Field(default=0, ge=0, le=10**12)
+
+
+class UsageLimitIn(BaseModel):
+    window: Literal["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet",
+                    "primary", "secondary", "daily", "monthly", "other"]
+    used_percent: float = Field(ge=0, le=100)
+    resets_at: Optional[str] = Field(default=None, max_length=64)
+
+
+class AgentUsageIn(BaseModel):
+    source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori", "antigravity"]
+    today: UsageCountsIn = Field(default_factory=UsageCountsIn)
+    this_month: UsageCountsIn = Field(default_factory=UsageCountsIn)
+    limits: list[UsageLimitIn] = Field(default_factory=list, max_length=4)
+    limits_at: Optional[str] = Field(default=None, max_length=64)
 
 
 class AgendaIn(BaseModel):
@@ -3444,6 +3509,7 @@ def feed_payload(
             "newest_seq": newest_seq,
             "delta": is_delta,
             "agent_status": feed_agent_status(eff_room),
+            "agent_usage": feed_agent_usage(eff_room),
             "operator_notice": OPERATOR_NOTICE,
             "room": eff_room,
             "owner_name": owner_display_name(eff_room, email=identity_email),
@@ -3644,6 +3710,30 @@ def chat_agent_feed(locked_room: Optional[str] = Depends(require_agent_key)):
     """에이전트용 피드. 화면에서 숨긴 원본까지 포함한다(아카이브용)."""
     room_guard = locked_room if isinstance(locked_room, str) else None
     return feed_payload(agent=True, room=room_guard)
+
+
+@app.post("/api/chat/agent-usage", dependencies=[Depends(rate_limit)])
+def chat_agent_usage(body: AgentUsageIn,
+                     ident: dict = Depends(require_agent_identity)):
+    """비서가 자기 모델 사용량(오늘·이달 횟수와 토큰, CLI가 알려 준 한도)을 보고한다.
+
+    모델 메뉴 옆에 보이는 숫자다. 보고한 방(비서 키의 방)에서만 보인다.
+    """
+    source = enforce_agent_source(ident, body.source)
+    room = agent_visible_room(ident["room"], source) or DEFAULT_ROOM
+    entry = {
+        "today": body.today.model_dump(),
+        "this_month": body.this_month.model_dump(),
+        "limits": [{"window": lim.window, "used_percent": round(lim.used_percent, 1),
+                    "resets_at": _usage_iso(lim.resets_at)} for lim in body.limits],
+        "limits_at": _usage_iso(body.limits_at),
+        "updated_at": now_iso(),
+    }
+    with store.lock:
+        _ensure_state(store.state)
+        store.state["agent_usage"].setdefault(normalize_room(room), {})[source] = entry
+        store.save()
+    return {"ok": True, "room": room, "source": source}
 
 
 @app.post("/api/chat/agent-status", dependencies=[Depends(rate_limit)])
