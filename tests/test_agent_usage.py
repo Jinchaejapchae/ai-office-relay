@@ -16,7 +16,7 @@ def future(hours=2):
     return (datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat()
 
 
-def test_usage_report_shows_in_feed_and_drops_past_limits(client):
+def test_usage_report_shows_in_feed_and_resets_past_limits(client):
     body = {"source": "claude",
             "today": {"calls": 3, "input_tokens": 1200, "output_tokens": 300},
             "this_month": {"calls": 40, "input_tokens": 90000, "output_tokens": 8000},
@@ -26,8 +26,9 @@ def test_usage_report_shows_in_feed_and_drops_past_limits(client):
     assert r.status_code == 200, r.text
     usage = feed(client)["agent_usage"]["claude"]
     assert usage["today"]["calls"] == 3
-    assert [lim["window"] for lim in usage["limits"]] == ["five_hour"]
+    assert [lim["window"] for lim in usage["limits"]] == ["five_hour", "seven_day"]
     assert usage["limits"][0]["used_percent"] == 38.4
+    assert usage["limits"][1]["used_percent"] == 0.0 and usage["limits"][1]["resets_at"] is None
 
 
 def test_usage_is_per_room_and_bound_to_agent_key(client):
