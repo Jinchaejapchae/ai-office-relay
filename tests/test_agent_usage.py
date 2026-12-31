@@ -49,3 +49,11 @@ def test_usage_rejects_bad_values_and_hides_stale(client):
     room = main.normalize_room(main.DEFAULT_ROOM)
     main.store.state["agent_usage"][room]["gemini"]["updated_at"] = "2020-01-01T00:00:00+00:00"
     assert "gemini" not in feed(client)["agent_usage"]
+
+
+def test_usage_keeps_which_model_muse_answered_with(client):
+    body = {"source": "muse", "today": {"calls": 1}, "via": "claude",
+            "limits": [{"window": "five_hour", "used_percent": 3, "resets_at": future()}]}
+    assert client.post("/api/chat/agent-usage", headers=ADMIN, json=body).status_code == 200
+    usage = feed(client)["agent_usage"]["muse"]
+    assert usage["via"] == "claude" and usage["limits"][0]["used_percent"] == 3

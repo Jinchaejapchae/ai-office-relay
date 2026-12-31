@@ -1717,6 +1717,8 @@ class AgentUsageIn(BaseModel):
     this_month: UsageCountsIn = Field(default_factory=UsageCountsIn)
     limits: list[UsageLimitIn] = Field(default_factory=list, max_length=4)
     limits_at: Optional[str] = Field(default=None, max_length=64)
+    # 뮤즈처럼 다른 모델로 답하는 비서: 실제로 쓴 모델의 사용량 줄 이름(그 모델의 한도를 같이 싣는다)
+    via: Optional[Literal["claude", "gemini", "antigravity", "gpt"]] = None
 
 
 class AgendaIn(BaseModel):
@@ -3731,6 +3733,8 @@ def chat_agent_usage(body: AgentUsageIn,
         "limits_at": _usage_iso(body.limits_at),
         "updated_at": now_iso(),
     }
+    if body.via:
+        entry["via"] = body.via
     with store.lock:
         _ensure_state(store.state)
         store.state["agent_usage"].setdefault(normalize_room(room), {})[source] = entry
