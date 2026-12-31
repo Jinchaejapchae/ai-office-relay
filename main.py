@@ -1336,7 +1336,7 @@ USAGE_STALE_SECONDS = 36 * 3600
 
 
 def feed_agent_usage(room: str) -> dict:
-    """화면용 모델 사용량. 하루 반 넘게 보고가 없던 것과 초기화 시각이 지난 한도는 뺀다."""
+    """화면용 모델 사용량. 하루 반 넘게 보고가 없던 것은 빼고, 초기화 시각이 지난 한도는 0%로 보인다."""
     _ensure_state(store.state)
     now = datetime.now(timezone.utc)
     out = {}
@@ -1352,10 +1352,12 @@ def feed_agent_usage(room: str) -> dict:
             reset = lim.get("resets_at")
             if reset:
                 try:
-                    if datetime.fromisoformat(reset) <= now:
-                        continue
+                    passed = datetime.fromisoformat(reset) <= now
                 except ValueError:
                     continue
+                if passed:
+                    # 초기화 시각이 지나면 빼지 않고 다 남은 것으로 보여 준다(다음 답에서 새 값이 온다).
+                    lim = {**lim, "used_percent": 0.0, "resets_at": None}
             limits.append(lim)
         out[source] = {**entry, "limits": limits}
     return out
