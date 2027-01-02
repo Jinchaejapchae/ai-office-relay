@@ -16,6 +16,7 @@ os.environ.pop("DATABASE_URL", None)  # 테스트는 파일 저장으로 고정
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+import common  # noqa: E402
 import main  # noqa: E402
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
@@ -1063,9 +1064,9 @@ def test_agent_message_mention_calls_agent_standalone():
 def test_antigravity_is_accepted_source():
     import main
     assert "antigravity" in main.AGENTS and main.NAMES["antigravity"] == "안티그래비티"
-    assert main.MENTION_PATTERNS["antigravity"].search("@안티그래비티 도와줘")
-    assert main.MENTION_PATTERNS["antigravity"].search("@안티 확인해줘")
-    assert main.MENTION_PATTERNS["antigravity"].search("@antigravity check")
+    assert common.MENTION_PATTERNS["antigravity"].search("@안티그래비티 도와줘")
+    assert common.MENTION_PATTERNS["antigravity"].search("@안티 확인해줘")
+    assert common.MENTION_PATTERNS["antigravity"].search("@antigravity check")
 
 
 def test_native_app_can_use_api_key_for_feed_send_clear():
