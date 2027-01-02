@@ -7,6 +7,7 @@ import time
 
 import pytest
 
+import common  # noqa: E402
 import main
 from sqlite_store import SQLiteStore
 from test_role_keys_limits import ADMIN, client, make_room  # noqa: F401
@@ -254,12 +255,12 @@ def test_idle_rate_buckets_are_dropped(client, monkeypatch):
 
 
 def test_long_ids_are_not_kept_in_memory():
-    main._clean_short_id.cache_clear()
+    common._clean_short_id.cache_clear()
     assert main.normalize_session_id("A" * 5000) == "a" * 40
     assert main.normalize_room("B" * 5000) == "b" * 32
-    assert main._clean_short_id.cache_info().currsize == 0
+    assert common._clean_short_id.cache_info().currsize == 0
     assert main.normalize_room(" Wife! ") == "wife" and main.normalize_room(None) == main.DEFAULT_ROOM
-    assert main._clean_short_id.cache_info().currsize == 2
+    assert common._clean_short_id.cache_info().currsize == 2
 
 
 def test_scan_never_lowers_a_number_taken_meanwhile():

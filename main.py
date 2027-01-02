@@ -36,96 +36,32 @@ import uuid
 import zipfile
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
-from functools import lru_cache
 from pathlib import Path
-from typing import Literal, Optional, Union
+from typing import Literal, Optional
 
 import httpx
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, Field
 
-AGENTS = ("muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori", "antigravity")
-NAMES = {"web": "대표님", "muse": "졸리", "pickle": "피클", "rok": "록비서",
-         "click": "클릭", "butjjang": "붓짱", "bird": "버드", "gemini": "제미나이",
-         "claude": "클로드", "gpt": "챗지피티", "nabdori": "납돌이", "antigravity": "안티그래비티"}
-MAX_TURNS = 999
-DEFAULT_TURNS = {"free": 999, "round": 999}
-MAX_ITEMS = 1000
-SESSION_TTL_SECONDS = 24 * 60 * 60
-KST = timezone(timedelta(hours=9))
-
-# 첨부 크기 상한 (무료 DB 0.5GB 보호)
-MB = 1024 * 1024
-ATTACHMENT_LIMITS = {"image": 10 * MB, "video": 50 * MB, "file": 20 * MB}
-ATTACHMENT_TOTAL_LIMIT = 400 * MB  # 전체 첨부 합계 상한
-MAX_ATTACHMENTS_PER_MESSAGE = 10
-
-MENTION_PATTERNS = {
-    "muse": re.compile(r"@(졸리|뮤즈|muse)\b", re.IGNORECASE),
-    "pickle": re.compile(r"@(피클|pickle)\b", re.IGNORECASE),
-    "rok": re.compile(r"@(록비서|rok)\b", re.IGNORECASE),
-    "click": re.compile(r"@(클릭|click)\b", re.IGNORECASE),
-    "butjjang": re.compile(r"@(붓짱|butjjang)\b", re.IGNORECASE),
-    "bird": re.compile(r"@(버드|bird)\b", re.IGNORECASE),
-    "gemini": re.compile(r"@(제미나이|gemini)\b", re.IGNORECASE),
-    "claude": re.compile(r"@(클로드|claude)\b", re.IGNORECASE),
-    "gpt": re.compile(r"@(챗지피티|gpt|chatgpt)\b", re.IGNORECASE),
-    "nabdori": re.compile(r"@(납돌이|nabdori)\b", re.IGNORECASE),
-    "antigravity": re.compile(r"@(안티그래비티|안티|antigravity)\b", re.IGNORECASE),
-}
-
-
-ALL_MENTION_PATTERN = re.compile(r"@(전체|모두|all)\b", re.IGNORECASE)
-CORE_ALL_AGENTS = ("muse", "gemini", "claude", "antigravity")
-DEFAULT_ROOM = "lee"
-DEFAULT_SESSION_ID = "default"
-DEFAULT_SESSION_TITLE = "기본 회의실"
-
-
-def _clean_id(raw: str, limit: int) -> str:
-    return re.sub(r"[^a-z0-9_-]", "", raw.strip().lower())[:limit]
-
-
-# 피드 한 번에 수천 번 불린다. 짧은 값만 기억해서, 요청에 실린 긴 글자가 메모리에 쌓이지 않게 한다.
-_clean_short_id = lru_cache(maxsize=2048)(_clean_id)
-
-
-def _normalize_id(raw: Optional[str], limit: int) -> str:
-    raw = raw or ""
-    return _clean_short_id(raw, limit) if len(raw) <= 64 else _clean_id(raw, limit)
-
-
-def normalize_room(room: Optional[str]) -> str:
-    return _normalize_id(room, 32) or DEFAULT_ROOM
-
-
-def item_room(obj: Optional[dict]) -> str:
-    if not isinstance(obj, dict):
-        return DEFAULT_ROOM
-    return normalize_room(obj.get("room"))
-
-
-def normalize_session_id(session_id: Optional[str]) -> str:
-    return _normalize_id(session_id, 40) or DEFAULT_SESSION_ID
-
-
-def item_session_id(obj: Optional[dict]) -> str:
-    if not isinstance(obj, dict):
-        return DEFAULT_SESSION_ID
-    return normalize_session_id(obj.get("session_id"))
-
-
-def find_mentions(text: str) -> list[str]:
-    found = [a for a in AGENTS if MENTION_PATTERNS[a].search(text or "")]
-    if ALL_MENTION_PATTERN.search(text or ""):
-        for a in CORE_ALL_AGENTS:
-            if a not in found:
-                found.append(a)
-    return found
-
+from common import (
+    AGENTS, ATTACHMENT_LIMITS, ATTACHMENT_TOTAL_LIMIT, DEFAULT_ROOM, DEFAULT_SESSION_ID,
+    DEFAULT_SESSION_TITLE, DEFAULT_TURNS, KST, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ITEMS,
+    MAX_TURNS, MB, NAMES, SESSION_TTL_SECONDS, env, find_mentions, item_room, item_session_id,
+    normalize_room, normalize_session_id, now_iso,
+)
+from schemas import (
+    AckIn, AgendaDeleteIn, AgendaIn, AgendaStatusIn, AgentKeyIn, AgentMessageIn, AgentStatusIn,
+    AgentUsageIn, CancelIn, ClaimIn, CodingModeIn, ConclusionIn, EndIn, ExtendIn, GoogleAuthIn,
+    ReplyIn, RoomCreateIn, RotateKeyIn, SendIn, SessionActivateIn, SessionCreateIn,
+    SessionDeleteIn, SessionRenameIn, SkillInstallIn, SkillToggleIn, WaitingTaskIn,
+)
+from skill_catalog import (
+    CURATED_SKILLS_CATALOG, MAX_ROOM_SKILLS, MAX_SKILL_INSTRUCTIONS_LEN, _CURATED_BY_ID,
+    fetch_github_skill,
+)
 
 _APPROVAL_WAIT_MARKERS = (
     "로컬 작업 승인 대기",
@@ -203,10 +139,6 @@ def append_repeat_confirmation(source: str, meeting: Optional[dict], room: Optio
     return notice
 
 
-def env(name: str, default: str = "") -> str:
-    return os.environ.get(name, default).strip()
-
-
 def allowed_emails() -> set[str]:
     return {e.strip().lower() for e in env("ALLOWED_EMAILS").split(",") if e.strip()}
 
@@ -231,10 +163,6 @@ def session_secret() -> bytes:
                   flush=True)
         secret = env("RELAY_SHARED_KEY")
     return secret.encode()
-
-
-def now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 # store.version은 켤 때마다 1부터 센다. 재시작 전과 번호가 겹쳐 앱이 옛 피드를 새것으로 알지 않게 ETag에 붙인다.
@@ -1584,220 +1512,6 @@ async def verify_google_token(id_token: str) -> dict:
     if resp.status_code != 200:
         raise HTTPException(status_code=401, detail="Google 토큰 검증 실패")
     return resp.json()
-
-
-# ---------------------------------------------------------------- 스키마
-
-class GoogleAuthIn(BaseModel):
-    id_token: str
-
-
-class SendIn(BaseModel):
-    message: str = Field(default="", max_length=8000)
-    attachments: list[str] = Field(default_factory=list,
-                                   max_length=MAX_ATTACHMENTS_PER_MESSAGE)
-    participants: list[Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori", "antigravity"]] = Field(
-        default=["muse", "pickle", "rok"], min_length=1
-    )
-    # free: 자유 토론(발언 수 상한), round: 순서제(턴 수)
-    mode: Literal["free", "round"] = "free"
-    meeting_turns: Optional[int] = Field(default=None, ge=1, le=MAX_TURNS)
-    target: Optional[Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori", "antigravity"]] = None
-    # 진행 중 회의에 대표님이 끼어들 때 기존 meeting_id 지정
-    meeting_id: Optional[str] = None
-    # 말풍선 답글: 원본 메시지 id
-    reply_to: Optional[str] = None
-    # 회의 시작 시 선택한 안건 id
-    agenda_id: Optional[str] = None
-    # 방 분리 ID (기본 "lee", 예: "wife")
-    room: str = Field(default=DEFAULT_ROOM, max_length=32)
-    # 대화 세션 ID (기본 "default")
-    session_id: Optional[str] = Field(default=None, max_length=40)
-    # 발신자 표시 이름 (비우면 기본 "대표님")
-    sender_name: Optional[str] = Field(default=None, max_length=40)
-    # True면 @전체 또는 @에이전트로 직접 호출한 비서만 1회 응답하고 자동 연쇄 진행 안 함
-    mention_only: bool = False
-
-    @model_validator(mode="after")
-    def _message_or_attachment(self):
-        if not self.message.strip() and not self.attachments:
-            raise ValueError("메시지 또는 첨부 파일이 필요합니다")
-        return self
-
-
-class WaitingTaskIn(BaseModel):
-    """비서가 지금 대표님의 승인을 기다리는 작업 하나. 카드 글에 적힌 작업 번호로 찾는다."""
-    id: str = Field(pattern=r"^[2-9a-hjkmnp-z]{5}$")
-    action: Literal["work", "publish", "merge"]
-    scope: str = Field(default="", max_length=200)
-    local: bool = False  # 격리 작업 폴더에서 하는 작업
-
-
-class ReplyIn(BaseModel):
-    id: str
-    reply: str = Field(default="", max_length=48000)
-    reply_to: Optional[str] = None
-    attachments: list[str] = Field(default_factory=list,
-                                   max_length=MAX_ATTACHMENTS_PER_MESSAGE)
-    consensus: bool = False
-    # 자유 토론 패스: 할 말이 없으면 pass=true (reply 비워도 됨)
-    pass_: bool = Field(default=False, alias="pass")
-    # 이 세션에서 이 비서가 승인을 기다리는 작업 전부. 빈 목록은 "없음", 생략은 "모름"이다.
-    waiting: Optional[list[WaitingTaskIn]] = Field(default=None, max_length=4)
-
-    model_config = {"populate_by_name": True}
-
-    @field_validator("waiting", mode="wrap")
-    @classmethod
-    def _bad_list_must_not_block_the_reply(cls, value, handler):
-        try:
-            return handler(value)
-        except ValidationError:
-            return None
-
-    @model_validator(mode="after")
-    def _reply_required_unless_pass(self):
-        if not self.pass_ and not self.reply.strip() and not self.attachments:
-            raise ValueError("패스(pass=true)가 아니면 reply가 필요합니다")
-        return self
-
-
-class ExtendIn(BaseModel):
-    meeting_id: str
-    add_turns: int = Field(default=4, ge=1, le=MAX_TURNS)
-
-
-class EndIn(BaseModel):
-    meeting_id: str
-
-
-class CancelIn(BaseModel):
-    ids: Optional[list[str]] = None
-    session_id: Optional[str] = None
-
-
-class ClaimIn(BaseModel):
-    # meeting_id 또는 item_id 중 하나로 회의 특정
-    meeting_id: Optional[str] = None
-    item_id: Optional[str] = None
-    source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori", "antigravity"]
-
-
-class AckIn(BaseModel):
-    ids: list[str] = Field(default_factory=list)
-
-
-class ConclusionIn(BaseModel):
-    """회의 결론 카드. 회의 종료 시 담당 비서가 1장 고정한다."""
-    meeting_id: Optional[str] = None
-    source: Optional[Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori", "antigravity"]] = None
-    decided: list[str] = Field(default_factory=list, max_length=50)
-    held: list[str] = Field(default_factory=list, max_length=50)
-    owners: dict[str, str] = Field(default_factory=dict)
-    approval_needed: Union[bool, str] = False
-
-
-class AgentMessageIn(BaseModel):
-    source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori", "antigravity"]
-    message: str = Field(default="", max_length=48000)
-    reply_to: Optional[str] = None
-    session_id: Optional[str] = Field(default=None, max_length=40)
-    attachments: list[str] = Field(default_factory=list,
-                                   max_length=MAX_ATTACHMENTS_PER_MESSAGE)
-
-
-class RoomCreateIn(BaseModel):
-    room: str = Field(default="", max_length=32)
-    owner_email: Optional[str] = Field(default=None, max_length=200)
-
-
-class RotateKeyIn(BaseModel):
-    # legacy: 역할 분리 전 방 키(기본, 하위 호환), owner: 소유자 키, agent: 비서 공용 키
-    role: Literal["legacy", "owner", "agent"] = "legacy"
-
-
-class AgentKeyIn(BaseModel):
-    source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori", "antigravity"]
-
-
-class AgentStatusIn(BaseModel):
-    source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori", "antigravity"]
-    status: Literal["ok", "quota_exceeded", "offline"] = "ok"
-    reset_at: Optional[str] = Field(default=None, max_length=64)
-
-
-class UsageCountsIn(BaseModel):
-    calls: int = Field(default=0, ge=0, le=10_000_000)
-    input_tokens: int = Field(default=0, ge=0, le=10**12)
-    output_tokens: int = Field(default=0, ge=0, le=10**12)
-
-
-class UsageLimitIn(BaseModel):
-    window: Literal["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet",
-                    "primary", "secondary", "daily", "monthly", "other"]
-    used_percent: float = Field(ge=0, le=100)
-    resets_at: Optional[str] = Field(default=None, max_length=64)
-
-
-class AgentUsageIn(BaseModel):
-    source: Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori", "antigravity"]
-    today: UsageCountsIn = Field(default_factory=UsageCountsIn)
-    this_month: UsageCountsIn = Field(default_factory=UsageCountsIn)
-    limits: list[UsageLimitIn] = Field(default_factory=list, max_length=4)
-    limits_at: Optional[str] = Field(default=None, max_length=64)
-    # 뮤즈처럼 다른 모델로 답하는 비서: 실제로 쓴 모델의 사용량 줄 이름(그 모델의 한도를 같이 싣는다)
-    via: Optional[Literal["claude", "gemini", "antigravity", "gpt"]] = None
-
-
-class AgendaIn(BaseModel):
-    room: Optional[str] = Field(default=None, max_length=32)
-    title: str = Field(min_length=1, max_length=300)
-    # 안건으로 회의 시작 시 바로 초대할 비서들 (참가자로 켜지고 @지목 전달)
-    invitees: list[Literal["muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori", "antigravity"]] = Field(default_factory=list)
-
-
-class AgendaStatusIn(BaseModel):
-    id: str
-    status: Literal["waiting", "active", "done"]
-
-
-class AgendaDeleteIn(BaseModel):
-    id: str
-
-
-class SessionCreateIn(BaseModel):
-    title: str = Field(default="새 세션", max_length=80)
-    room: Optional[str] = Field(default=None, max_length=32)
-
-
-class SessionRenameIn(BaseModel):
-    id: str = Field(min_length=1, max_length=40)
-    title: str = Field(min_length=1, max_length=80)
-    room: Optional[str] = Field(default=None, max_length=32)
-
-
-class SessionActivateIn(BaseModel):
-    id: str = Field(min_length=1, max_length=40)
-    device_id: str = Field(pattern=r"^[A-Za-z0-9-]{8,64}$")
-    platform: Literal["mac", "iphone", "android", "web"] = "web"
-    room: Optional[str] = Field(default=None, max_length=32)
-
-
-class CodingModeIn(BaseModel):
-    on: bool
-    target: Literal["muse_team", "claude", "antigravity"] = "muse_team"
-    # 앱이 지시 글 앞에 붙이는 이름이다. 줄바꿈·태그 괄호·HTML은 받지 않는다.
-    repo: str = Field(default="", max_length=100, pattern=r"^[^\x00-\x1f\x7f<>\[\]]*$")
-    new_project: bool = False
-    device_id: str = Field(pattern=r"^[A-Za-z0-9-]{8,64}$")
-    platform: Literal["mac", "iphone", "android", "web"] = "web"
-    base_rev: Optional[int] = None  # 이 기기가 마지막으로 본 rev
-    undo: bool = False  # 사용자가 누른 끄기가 아니라, 답을 못 받은 자기 켜기를 되돌리는 끄기
-
-
-class SessionDeleteIn(BaseModel):
-    id: str = Field(min_length=1, max_length=40)
-    room: Optional[str] = Field(default=None, max_length=32)
 
 
 # ---------------------------------------------------------------- 앱
@@ -4793,156 +4507,6 @@ def download_latest_app_release(platform: AppPlatform, _email: str = Depends(req
 
 # ---------------------------------------------------------------- GitHub 스킬 · MCP 스토어 (방별 관리)
 
-MAX_ROOM_SKILLS = 24
-MAX_SKILL_INSTRUCTIONS_LEN = 1200
-
-CURATED_SKILLS_CATALOG: list[dict] = [
-    {
-        "id": "skill-deep-research",
-        "kind": "skill",
-        "category": "리서치 · 분석",
-        "name": "심층 리서치 · 근거 비교",
-        "description": "다각도 조사, 핵심 근거·출처 분리, 비교표 중심 답변",
-        "source_url": "https://github.com/anthropics/skills",
-        "instructions": "복잡한 조사·비교 요청이 오면 (1) 확인된 사실과 추론을 분리하고 (2) 장단점·대안을 비교표로 정리하며 (3) 핵심 근거와 출처를 짧게 명시하고 (4) 실행 가능한 다음 행동을 1~3가지 제안한다.",
-    },
-    {
-        "id": "skill-frontend-design",
-        "kind": "skill",
-        "category": "디자인 · UI",
-        "name": "프리미엄 UI · 시각화 디자인",
-        "description": "Apple/Linear급 완성도의 인터랙티브 HTML/SVG 시각화 제작",
-        "source_url": "https://github.com/anthropics/skills/tree/main/skills/frontend-design",
-        "instructions": "HTML/UI/시각화 결과물을 만들 때는 뻔한 기본 템플릿을 피하고, 명확한 시각적 계층·여백·다크/라이트 대응·반응형 레이아웃·인터랙티브 컨트롤을 갖춘 단일 파일 ```html:제목.html 코드블록으로 제공한다.",
-    },
-    {
-        "id": "skill-flow-nano-banana",
-        "kind": "skill",
-        "category": "디자인 · UI",
-        "name": "Google Flow · Nano Banana 3 프롬프트 팩",
-        "description": "구글 Flow·나노바나나3 전용 복붙 프롬프트 팩(투명 PNG·레이어 SVG·HEX·배치 변형)",
-        "source_url": "https://cloud.google.com/blog/products/ai-machine-learning/ultimate-prompting-guide-for-nano-banana",
-        "instructions": "Google Flow·Nano Banana 3 프롬프트 요청에는 (1) 영어 완성 프롬프트 3~6종(피사체·구도·광원·재질·카메라·따옴표 정확 텍스트·HEX 색상·출력 형식[표준/투명 PNG/레이어 분해/편집 가능 SVG] 명시)과 (2) Flow 권장 설정(비율·초안 1K/2K→최종 4K/8K·텍스트/레이어는 High Thinking)을 정리하고, (3) 3종 이상이면 카드별 원클릭 복사 버튼이 달린 ```html:Flow_프롬프트팩.html 코드블록으로 제공한다. 수정 요청은 1턴 1변경 + 유지 조건(keep clause)을 포함하며, 구글 계정 자동화·브라우저 봇은 절대 쓰지 않는다.",
-    },
-    {
-        "id": "skill-docs-report",
-        "kind": "skill",
-        "category": "문서 · 기획",
-        "name": "기획서 · 보고서 · 발표안",
-        "description": "결론 우선 구조(BLUF)로 기획서·제안서·발표 구성안 작성",
-        "source_url": "https://github.com/anthropics/skills",
-        "instructions": "보고서·기획서·발표안 요청에는 핵심 결론을 첫 3줄에 먼저 제시(BLUF)하고, 배경→핵심 근거→실행안→리스크/대응 순으로 표와 체크리스트를 활용해 바로 복붙 가능한 완성본을 작성한다.",
-    },
-    {
-        "id": "skill-systematic-debugging",
-        "kind": "skill",
-        "category": "코딩 · 개발",
-        "name": "체계적 버그 진단 (Superpowers)",
-        "description": "추측 수정 금지 — 재현·근본 원인 추적·최소 변경 검증",
-        "source_url": "https://github.com/obra/superpowers",
-        "instructions": "버그·오류 해결 시 성급히 임시 패치를 제안하지 말고, (1) 증상과 정확한 재현 조건 정리 → (2) 가능한 근본 원인 2~3개 가설 수립 → (3) 확인 명령어/로그로 원인 확정 → (4) 최소 범위 수정안과 재발 방지 테스트 순으로 답한다.",
-    },
-    {
-        "id": "skill-en-ko-translate",
-        "kind": "skill",
-        "category": "번역 · 글쓰기",
-        "name": "자연스러운 한·영 전문 번역",
-        "description": "직역 대신 문맥·전문용어·어조를 살린 자연스러운 번역",
-        "source_url": "https://github.com/Jinchaejapchae/Claude-config",
-        "instructions": "번역 요청 시 직역투를 피하고 원문의 의도와 톤(격식/친근/기술 문서)을 살려 자연스럽게 옮긴다. 고유명사·전문 용어는 일관되게 유지하고, 뉘앙스 차이가 큰 표현은 짧은 주석 1줄만 덧붙인다.",
-    },
-    {
-        "id": "skill-meeting-notes",
-        "kind": "skill",
-        "category": "문서 · 기획",
-        "name": "회의록 · 액션아이템 정리",
-        "description": "대화·녹취에서 결정사항·보류·담당자·기한을 구조화",
-        "source_url": "https://github.com/Jinchaejapchae/Claude-config",
-        "instructions": "회의 내용이나 긴 대화 정리 요청에는 [핵심 요약 3줄] / [결정된 사항] / [보류·추가 확인] / [담당자별 할 일(Action Items)] 4개 섹션으로 빠짐없이 구조화한다.",
-    },
-    {
-        "id": "skill-content-writer",
-        "kind": "skill",
-        "category": "번역 · 글쓰기",
-        "name": "블로그 · SNS · 메일 초안",
-        "description": "읽기 쉬운 도입·핵심 메시지·행동 유도 문구까지 완성 초안",
-        "source_url": "https://github.com/Jinchaejapchae/Claude-config",
-        "instructions": "블로그·SNS·공지·메일 초안 작성 시 대상 독자와 목적에 맞춰 시선을 끄는 첫 문장, 짧은 단락, 핵심 포인트 요약, 자연스러운 마무리까지 바로 쓸 수 있는 초안을 작성한다(외부 실제 발송/게시는 자동 실행하지 않음).",
-    },
-    {
-        "id": "skill-data-math",
-        "kind": "skill",
-        "category": "리서치 · 분석",
-        "name": "데이터 분석 · 수식 · 차트",
-        "description": "정확한 LaTeX 수식·통계 계산·인터랙티브 차트 생성",
-        "source_url": "https://github.com/Jinchaejapchae/Claude-config",
-        "instructions": "수치·통계·공학 계산 요청에는 근사 추측을 피하고 정확한 LaTeX 수식($...$/$$...$$)과 단위·가정을 명시하며, 데이터가 주어지면 핵심 지표 요약과 함께 인터랙티브 HTML 차트로 시각화한다.",
-    },
-    {
-        "id": "skill-langextract",
-        "kind": "skill",
-        "category": "문서 · 기획",
-        "name": "LangExtract 원문 근거 추출",
-        "description": "첨부 문서에서 핵심 항목을 추출하고 원문 위치·하이라이트 HTML 뷰어 제공",
-        "source_url": "https://github.com/google/langextract",
-        "instructions": "첨부 문서(PDF·DOCX·TXT·계약서·보고서 등)의 항목 추출·정리 요청에는 추측 없이 원문 그대로의 근거 구절과 줄 번호를 대조해 마크다운 표로 정리하고, 원문 하이라이트 분할 뷰어(```html:근거추출_문서명.html)를 함께 제공한다. 원문에서 확인되지 않은 값은 '원문 미확인'으로 명시한다.",
-    },
-    {
-        "id": "mcp-context7",
-        "kind": "mcp",
-        "category": "MCP 도구",
-        "name": "Context7 (최신 공식 문서 MCP)",
-        "description": "Next.js·React·Python 등 최신 라이브러리 공식 문서를 실시간 조회",
-        "source_url": "https://github.com/upstash/context7",
-        "mcp_command": "claude mcp add context7 -- npx -y @upstash/context7-mcp",
-        "instructions": "라이브러리·프레임워크 최신 API 질문 시 설치된 Context7 MCP 도구가 있으면 우선 조회해 최신 문법 기준으로 답한다.",
-    },
-    {
-        "id": "mcp-fetch",
-        "kind": "mcp",
-        "category": "MCP 도구",
-        "name": "Fetch (웹페이지 읽기 MCP)",
-        "description": "공식 MCP 서버 — URL 본문을 마크다운으로 깔끔하게 추출",
-        "source_url": "https://github.com/modelcontextprotocol/servers",
-        "mcp_command": "claude mcp add fetch -- uvx mcp-server-fetch",
-        "instructions": "사용자가 공유한 URL 요약·분석 시 Fetch MCP 도구가 활성화되어 있으면 원문을 직접 확인해 근거 기반으로 답한다.",
-    },
-    {
-        "id": "mcp-sequential-thinking",
-        "kind": "mcp",
-        "category": "MCP 도구",
-        "name": "Sequential Thinking (심층 추론 MCP)",
-        "description": "공식 MCP 서버 — 복잡한 설계·문제 풀이를 단계적으로 분해",
-        "source_url": "https://github.com/modelcontextprotocol/servers",
-        "mcp_command": "claude mcp add sequential-thinking -- npx -y @modelcontextprotocol/server-sequential-thinking",
-        "instructions": "복잡한 아키텍처 설계나 다단계 추론 문제에서는 가설 검증과 트레이드오프를 단계별로 점검한 뒤 최종 결론을 제시한다.",
-    },
-    {
-        "id": "mcp-playwright",
-        "kind": "mcp",
-        "category": "MCP 도구",
-        "name": "Playwright (브라우저 자동화 MCP)",
-        "description": "Microsoft 공식 MCP — 웹 페이지 테스트·스크린샷·요소 점검",
-        "source_url": "https://github.com/microsoft/playwright-mcp",
-        "mcp_command": "claude mcp add playwright -- npx -y @playwright/mcp@latest",
-        "instructions": "웹 페이지 UI 검증이나 브라우저 동작 확인 시 Playwright MCP 도구를 활용해 실제 DOM·스크린샷 근거를 확인한다.",
-    },
-]
-_CURATED_BY_ID = {item["id"]: item for item in CURATED_SKILLS_CATALOG}
-
-
-class SkillInstallIn(BaseModel):
-    catalog_id: Optional[str] = Field(default=None, max_length=80)
-    github_url: Optional[str] = Field(default=None, max_length=400)
-    room: Optional[str] = Field(default=None, max_length=32)
-
-
-class SkillToggleIn(BaseModel):
-    id: str = Field(min_length=1, max_length=80)
-    enabled: bool = True
-    room: Optional[str] = Field(default=None, max_length=32)
-
-
 def _room_skills_list(room: Optional[str]) -> list[dict]:
     norm = normalize_room(room)
     _ensure_state(store.state)
@@ -4963,115 +4527,6 @@ def room_active_skills(room: Optional[str]) -> list[dict]:
             "instructions": str(sk.get("instructions") or "")[:MAX_SKILL_INSTRUCTIONS_LEN],
         })
     return out
-
-
-def _candidate_github_raw_urls(url_or_repo: str) -> list[str]:
-    raw = (url_or_repo or "").strip()
-    if not raw:
-        raise HTTPException(status_code=422, detail="GitHub 주소 또는 owner/repo를 입력해 주세요")
-
-    # Shorthand: owner/repo
-    if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", raw):
-        owner, repo = raw.split("/", 1)
-        repo = repo.removesuffix(".git")
-        return [
-            f"https://raw.githubusercontent.com/{owner}/{repo}/main/SKILL.md",
-            f"https://raw.githubusercontent.com/{owner}/{repo}/master/SKILL.md",
-            f"https://raw.githubusercontent.com/{owner}/{repo}/main/README.md",
-            f"https://raw.githubusercontent.com/{owner}/{repo}/master/README.md",
-        ]
-
-    from urllib.parse import urlparse
-    parsed = urlparse(raw)
-    host = (parsed.hostname or "").lower()
-    if parsed.scheme != "https" or host not in ("github.com", "raw.githubusercontent.com"):
-        raise HTTPException(status_code=422, detail="https://github.com 또는 raw.githubusercontent.com 주소만 허용됩니다")
-
-    parts = [seg for seg in parsed.path.split("/") if seg]
-    if host == "raw.githubusercontent.com":
-        if len(parts) < 4:
-            raise HTTPException(status_code=422, detail="올바른 raw GitHub 파일 주소가 아닙니다")
-        return [raw]
-
-    if len(parts) < 2:
-        raise HTTPException(status_code=422, detail="GitHub 저장소 주소(owner/repo)를 확인해 주세요")
-    owner, repo = parts[0], parts[1].removesuffix(".git")
-    rest = parts[2:]
-    if len(rest) >= 3 and rest[0] == "blob":
-        branch = rest[1]
-        sub = "/".join(rest[2:])
-        return [f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{sub}"]
-    if len(rest) >= 3 and rest[0] == "tree":
-        branch = rest[1]
-        sub = "/".join(rest[2:]).rstrip("/")
-        return [
-            f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{sub}/SKILL.md",
-            f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{sub}/README.md",
-        ]
-    return [
-        f"https://raw.githubusercontent.com/{owner}/{repo}/main/SKILL.md",
-        f"https://raw.githubusercontent.com/{owner}/{repo}/master/SKILL.md",
-        f"https://raw.githubusercontent.com/{owner}/{repo}/main/README.md",
-        f"https://raw.githubusercontent.com/{owner}/{repo}/master/README.md",
-    ]
-
-
-def _parse_skill_markdown(raw_md: str, fallback_name: str, source_url: str) -> dict:
-    text = (raw_md or "").replace("\r\n", "\n").strip()
-    name = fallback_name
-    desc = ""
-    body = text
-    fm = re.match(r"^---\n([\s\S]*?)\n---\n?", text)
-    if fm:
-        header = fm.group(1)
-        body = text[fm.end():].strip()
-        m_name = re.search(r"^name:\s*(.+)$", header, re.MULTILINE)
-        m_desc = re.search(r"^description:\s*(.+)$", header, re.MULTILINE)
-        if m_name:
-            name = m_name.group(1).strip().strip("\"'")[:80] or name
-        if m_desc:
-            desc = m_desc.group(1).strip().strip("\"'")[:200]
-    if not desc:
-        for line in body.splitlines():
-            clean = line.strip().lstrip("#").strip()
-            if clean and not clean.startswith("![") and not clean.startswith("<"):
-                desc = clean[:200]
-                break
-    slug = re.sub(r"[^a-z0-9_-]+", "-", name.lower()).strip("-_")[:40] or uuid.uuid4().hex[:8]
-    return {
-        "id": f"gh-{slug}",
-        "kind": "skill",
-        "category": "GitHub 설치",
-        "name": name,
-        "description": desc or "GitHub에서 가져온 스킬",
-        "source_url": source_url,
-        "instructions": body[:MAX_SKILL_INSTRUCTIONS_LEN],
-    }
-
-
-async def fetch_github_skill(url_or_repo: str) -> dict:
-    candidates = _candidate_github_raw_urls(url_or_repo)
-    last_status = 404
-    async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
-        for url in candidates:
-            try:
-                resp = await client.get(url, headers={"User-Agent": "ai-office-relay/1.0"})
-            except Exception:
-                continue
-            last_status = resp.status_code
-            if resp.status_code == 200 and resp.text.strip():
-                raw_text = resp.text[:32768]
-                # Derive readable fallback name from URL path
-                segs = [p for p in url.split("/") if p]
-                fallback = segs[-2] if len(segs) >= 2 and segs[-1].lower().endswith(".md") else segs[-1]
-                canonical = url_or_repo.strip()
-                if not canonical.startswith("http"):
-                    canonical = f"https://github.com/{canonical}"
-                return _parse_skill_markdown(raw_text, fallback, canonical)
-    raise HTTPException(
-        status_code=404,
-        detail=f"GitHub에서 SKILL.md 또는 README.md를 찾지 못했습니다 (HTTP {last_status}). 공개 저장소 주소인지 확인해 주세요.",
-    )
 
 
 @app.get("/api/chat/skills", dependencies=[Depends(rate_limit)])

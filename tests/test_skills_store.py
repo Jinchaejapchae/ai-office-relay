@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import main  # noqa: E402
+import skill_catalog  # noqa: E402
 
 
 def _make_client(monkeypatch, tmp_path):
@@ -120,15 +121,15 @@ def test_skills_catalog_install_toggle_delete_and_isolation(monkeypatch, tmp_pat
 
 
 def test_parse_github_skill_urls_rejects_non_github():
-    urls = main._candidate_github_raw_urls("https://github.com/anthropics/skills/blob/main/skills/pdf/SKILL.md")
+    urls = skill_catalog._candidate_github_raw_urls("https://github.com/anthropics/skills/blob/main/skills/pdf/SKILL.md")
     assert urls[0] == "https://raw.githubusercontent.com/anthropics/skills/main/skills/pdf/SKILL.md"
 
-    repo_urls = main._candidate_github_raw_urls("obra/superpowers")
+    repo_urls = skill_catalog._candidate_github_raw_urls("obra/superpowers")
     assert any("raw.githubusercontent.com/obra/superpowers/main/SKILL.md" in u for u in repo_urls)
 
     for bad in ("http://127.0.0.1:8000/secret", "https://evil.example.com/SKILL.md", "file:///etc/passwd"):
         try:
-            main._candidate_github_raw_urls(bad)
+            skill_catalog._candidate_github_raw_urls(bad)
             raise AssertionError(f"Should reject {bad}")
         except main.HTTPException as exc:
             assert exc.status_code == 422
