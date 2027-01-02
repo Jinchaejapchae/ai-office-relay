@@ -273,6 +273,9 @@ def _ensure_state(state: dict) -> dict:
     if not isinstance(state.get("agent_usage"), dict):
         state["agent_usage"] = {}
     state.setdefault("sessions_by_room", {})
+    # 마지막으로 연 세션: {room: {session_id, device_id, platform, at}}
+    if not isinstance(state.get("active_session"), dict):
+        state["active_session"] = {}
     if not isinstance(state.get("push_subs"), list):
         state["push_subs"] = []
     # 로그아웃한 로그인 토큰: {서명의 sha256: 원래 만료 시각}
@@ -1748,6 +1751,13 @@ class SessionRenameIn(BaseModel):
     room: Optional[str] = Field(default=None, max_length=32)
 
 
+class SessionActivateIn(BaseModel):
+    id: str = Field(min_length=1, max_length=40)
+    device_id: str = Field(pattern=r"^[A-Za-z0-9-]{8,64}$")
+    platform: Literal["mac", "iphone", "android", "web"] = "web"
+    room: Optional[str] = Field(default=None, max_length=32)
+
+
 class SessionDeleteIn(BaseModel):
     id: str = Field(min_length=1, max_length=40)
     room: Optional[str] = Field(default=None, max_length=32)
@@ -1958,8 +1968,11 @@ def visible_sessions(
 ) -> list[dict]:
     r = normalize_room(room)
     sessions = ensure_room_sessions(r)
-    # 모든 세션이 숨겨져 있으면 기본 회의실을 빈 상태로 복구
-    if not any(not sess.get("hidden") for sess in sessions):
+    archive_days = env_int("SESSION_ARCHIVE_DAYS", 30)
+    now_dt = datetime.now(timezone.utc)
+    # 모든 세션이 숨겨졌거나 보관됐으면 기본 회의실을 빈 상태로 복구
+    if not any(not sess.get("hidden") and not _is_session_auto_archived(sess, now_dt, archive_days)
+               for sess in sessions):
         ts = now_iso()
         default_sess = next((sess for sess in sessions if sess.get("id") == DEFAULT_SESSION_ID), None)
         if default_sess is not None:
@@ -1979,8 +1992,6 @@ def visible_sessions(
     for i in source_items:
         if item_room(i) == r and not i.get("passed"):
             counts[item_session_id(i)] += 1
-    archive_days = env_int("SESSION_ARCHIVE_DAYS", 30)
-    now_dt = datetime.now(timezone.utc)
     out = []
     for sess in sessions:
         if sess.get("hidden"):
@@ -3499,6 +3510,7 @@ def feed_payload(
     )
 
     eff_room = target_room or DEFAULT_ROOM
+    sessions = visible_sessions(eff_room, precomputed_visible=vis_items, include_archived=include_archived)
     return {"items": page_items, "active_meetings": active,
             "latest_conclusion": latest_conclusion,
             "ended_meetings": ended[-5:],
@@ -3521,7 +3533,8 @@ def feed_payload(
             "owner_default_name": room_default_owner_name(eff_room, email=identity_email),
             "local_exec": room_local_exec_policy(eff_room),
             "session_id": target_session,
-            "sessions": visible_sessions(eff_room, precomputed_visible=vis_items, include_archived=include_archived),
+            "sessions": sessions,
+            "active_session": feed_active_session(eff_room, sessions),
             "archived_sessions_count": count_archived_sessions(eff_room),
             "deleted_artifacts": list((store.state.get("deleted_artifacts") or {}).get(eff_room, []))}
 
@@ -3654,6 +3667,30 @@ def chat_create_session(body: SessionCreateIn, email: str = Depends(require_sess
         store.save()
         out = visible_sessions(effective)
     return {"ok": True, "room": effective, "session": sess, "sessions": out}
+
+
+def feed_active_session(room: str, sessions: list[dict]) -> Optional[dict]:
+    """이 방에서 마지막으로 연 세션. 지워졌거나 목록에 없으면 None."""
+    entry = store.state["active_session"].get(room)
+    if not isinstance(entry, dict) or not any(s["id"] == entry.get("session_id") for s in sessions):
+        return None
+    return dict(entry)
+
+
+@app.post("/api/chat/sessions/activate", dependencies=[Depends(rate_limit)])
+def chat_activate_session(body: SessionActivateIn, email: str = Depends(require_session_or_api_key)):
+    """사용자가 한 기기에서 세션을 열었다고 알린다. 다른 기기는 피드의 active_session을 보고 이동을 권한다."""
+    require_owner_identity(email)
+    effective = room_for_identity(email, body.room)
+    with store.lock:
+        _ensure_state(store.state)
+        if not any(s["id"] == body.id for s in visible_sessions(effective, include_archived=True)):
+            raise HTTPException(status_code=404, detail="세션을 찾을 수 없습니다")
+        entry = {"session_id": body.id, "device_id": body.device_id,
+                 "platform": body.platform, "at": now_iso()}
+        store.state["active_session"][effective] = entry
+        store.save()
+    return {"ok": True, "room": effective, "active_session": entry}
 
 
 @app.post("/api/chat/sessions/rename", dependencies=[Depends(rate_limit)])
