@@ -32,7 +32,7 @@ def client(tmp_path, monkeypatch):
                  "ROOM_ATTACHMENT_LIMIT_MB", "ROOM_MAX_AGENDAS",
                  "ROOM_MAX_SESSIONS"):
         monkeypatch.delenv(name, raising=False)
-    main.store = main.FileStore(str(tmp_path / "state.json"))
+    main.store = main.FileStore(str(tmp_path / "state.json"), main._store_notify)
     main.attachments_store = main.FileAttachments(str(tmp_path / "attachments.json"))
     main._agent_message_rate.clear()
     main._rate.clear()

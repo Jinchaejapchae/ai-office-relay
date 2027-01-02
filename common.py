@@ -92,3 +92,36 @@ def env(name: str, default: str = "") -> str:
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+_warned_session_secret = False
+
+
+def session_secret() -> bytes:
+    """로그인 토큰·첨부 링크 서명 키.
+
+    SESSION_SECRET이 없으면 예전처럼 RELAY_SHARED_KEY를 쓰는데, 그러면 공용 키를 가진
+    누구나 아무 이메일의 로그인 토큰을 만들 수 있다. 바꾸면 기존 로그인과 예전 첨부
+    링크가 한 번 끊기므로 자동으로 바꾸지 않고 경고만 남긴다.
+    """
+    global _warned_session_secret
+    secret = env("SESSION_SECRET")
+    if not secret:
+        if not _warned_session_secret:
+            _warned_session_secret = True
+            print("[경고] SESSION_SECRET이 없어 RELAY_SHARED_KEY로 로그인 토큰을 서명합니다. "
+                  "공용 키를 가진 쪽이 로그인 토큰을 만들 수 있으니 SESSION_SECRET을 따로 넣어 주세요.",
+                  flush=True)
+        secret = env("RELAY_SHARED_KEY")
+    return secret.encode()
+
+
+def env_int(name: str, default: int) -> int:
+    try:
+        return max(1, int(env(name, str(default))))
+    except ValueError:
+        return default
+
+
+def kst_day() -> str:
+    return datetime.now(KST).strftime("%Y-%m-%d")

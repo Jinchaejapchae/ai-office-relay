@@ -6,6 +6,8 @@ import pytest
 
 from test_relay import main
 
+import storage
+
 
 def test_corrupt_state_stops_instead_of_starting_empty(tmp_path):
     path = tmp_path / "state.json"
@@ -31,7 +33,7 @@ def test_daily_backup_once_per_day_and_pruned(tmp_path, monkeypatch):
     store = main.FileStore(str(path))
     store.save(notify=False)  # 첫 저장: 아직 남길 파일이 없다
     for n, day in enumerate(("2026-12-26", "2026-12-27", "2026-12-28"), start=1):
-        monkeypatch.setattr(main, "kst_day", lambda d=day: d)
+        monkeypatch.setattr(storage, "kst_day", lambda d=day: d)
         store.state["marker"] = n
         store.save(notify=False)
         store.state["marker"] = n * 10
@@ -91,7 +93,7 @@ def test_full_disk_keeps_saving_and_leaves_no_partial_backup(tmp_path, monkeypat
         dst.write_text("half", encoding="utf-8")
         raise OSError(28, "No space left on device")
 
-    monkeypatch.setattr(main.shutil, "copyfile", half_copy)
+    monkeypatch.setattr(storage.shutil, "copyfile", half_copy)
     for n in range(3):
         store.state["marker"] = n
         store.save(notify=False)

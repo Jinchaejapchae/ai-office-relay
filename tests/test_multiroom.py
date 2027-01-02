@@ -28,7 +28,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.delenv("ROOM_API_KEYS", raising=False)
     monkeypatch.delenv("ROOM_BY_EMAIL", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    main.store = main.FileStore(str(tmp_path / "state.json"))
+    main.store = main.FileStore(str(tmp_path / "state.json"), main._store_notify)
     main.attachments_store = main.FileAttachments(str(tmp_path / "attachments.json"))
     main._agent_message_rate.clear()
     return TestClient(main.app)
@@ -249,7 +249,7 @@ def test_attachment_room_isolation(client):
 def test_room_registry_persists_in_state_file(client, tmp_path):
     key = make_room(client, "alice", "alice@example.com")
     # 같은 상태 파일을 다시 읽어도 방 키 인증이 유지된다
-    main.store = main.FileStore(str(tmp_path / "state.json"))
+    main.store = main.FileStore(str(tmp_path / "state.json"), main._store_notify)
     assert main.room_for_api_key(key) == "alice"
     assert client.get("/api/chat/signal?source=claude",
                       headers={"X-API-Key": key}).status_code == 200

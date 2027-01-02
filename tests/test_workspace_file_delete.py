@@ -23,7 +23,7 @@ def _reset_state(monkeypatch, tmp_path):
     monkeypatch.setenv("RATE_LIMIT_PER_MIN", "10000")
     monkeypatch.delenv("ROOM_API_KEYS", raising=False)
     monkeypatch.delenv("ROOM_BY_EMAIL", raising=False)
-    monkeypatch.setattr(relay, "store", relay.FileStore(str(tmp_path / "state.json")))
+    monkeypatch.setattr(relay, "store", relay.FileStore(str(tmp_path / "state.json"), relay._store_notify))
     monkeypatch.setattr(relay, "attachments_store", relay.FileAttachments(str(tmp_path / "attachments.json")))
     relay._agent_message_rate.clear()
     relay._rate.clear()
