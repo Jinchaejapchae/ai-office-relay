@@ -163,3 +163,19 @@ def test_flow_nano_banana_curated_skill_and_prompt_budget(monkeypatch, tmp_path)
     pend = client.get("/api/chat/pending?source=antigravity", headers=admin_hdr).json()["items"]
     assert any(sk["id"] == "skill-flow-nano-banana" for sk in pend[0].get("active_skills", []))
 
+
+
+def test_every_enabled_skill_reaches_the_assistant(monkeypatch, tmp_path):
+    client = _make_client(monkeypatch, tmp_path)
+    admin_hdr = {"X-API-Key": "test-admin-key-123456"}
+    ids = [item["id"] for item in main.CURATED_SKILLS_CATALOG]
+    assert len(ids) > 8
+    for sid in ids:
+        assert client.post("/api/chat/skills/install", json={"catalog_id": sid}, headers=admin_hdr).status_code == 200
+    client.post(
+        "/api/chat/send",
+        json={"message": "@클로드 안녕", "participants": ["claude"], "mode": "free", "mention_only": True},
+        headers=admin_hdr,
+    )
+    item = client.get("/api/chat/pending?source=claude", headers=admin_hdr).json()["items"][0]
+    assert [sk["id"] for sk in item["active_skills"]] == ids
