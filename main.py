@@ -304,8 +304,6 @@ class CloudResponder:
 cloud_responder = CloudResponder()
 
 
-
-
 def _store_notify() -> None:
     event_hub.notify("state")
     cloud_responder.trigger()
