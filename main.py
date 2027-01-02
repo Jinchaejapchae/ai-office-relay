@@ -237,6 +237,10 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+# store.version은 켤 때마다 1부터 센다. 재시작 전과 번호가 겹쳐 앱이 옛 피드를 새것으로 알지 않게 ETag에 붙인다.
+_BOOT_ID = secrets.token_hex(4)
+
+
 # ---------------------------------------------------------------- 상태 저장
 
 def _empty_state() -> dict:
@@ -276,6 +280,9 @@ def _ensure_state(state: dict) -> dict:
     # 마지막으로 연 세션: {room: {session_id, device_id, platform, at}}
     if not isinstance(state.get("active_session"), dict):
         state["active_session"] = {}
+    # Coding ON/OFF: {room: {on, target, repo, new_project, device_id, platform, at, rev}}
+    if not isinstance(state.get("coding_mode"), dict):
+        state["coding_mode"] = {}
     if not isinstance(state.get("push_subs"), list):
         state["push_subs"] = []
     # 로그아웃한 로그인 토큰: {서명의 sha256: 원래 만료 시각}
@@ -1776,6 +1783,18 @@ class SessionActivateIn(BaseModel):
     room: Optional[str] = Field(default=None, max_length=32)
 
 
+class CodingModeIn(BaseModel):
+    on: bool
+    target: Literal["muse_team", "claude", "antigravity"] = "muse_team"
+    # 앱이 지시 글 앞에 붙이는 이름이다. 줄바꿈·태그 괄호·HTML은 받지 않는다.
+    repo: str = Field(default="", max_length=100, pattern=r"^[^\x00-\x1f\x7f<>\[\]]*$")
+    new_project: bool = False
+    device_id: str = Field(pattern=r"^[A-Za-z0-9-]{8,64}$")
+    platform: Literal["mac", "iphone", "android", "web"] = "web"
+    base_rev: Optional[int] = None  # 이 기기가 마지막으로 본 rev
+    undo: bool = False  # 사용자가 누른 끄기가 아니라, 답을 못 받은 자기 켜기를 되돌리는 끄기
+
+
 class SessionDeleteIn(BaseModel):
     id: str = Field(min_length=1, max_length=40)
     room: Optional[str] = Field(default=None, max_length=32)
@@ -2614,6 +2633,8 @@ def admin_delete_room(room: str):
     with store.lock:
         if dynamic_rooms().pop(room, None) is None:
             raise HTTPException(status_code=404, detail="동적 방이 아닙니다")
+        # 같은 이름으로 다시 초대한 사람이 앞사람의 Coding ON을 물려받지 않게 한다
+        store.state.get("coding_mode", {}).pop(room, None)
         store.save(notify=False)
     return {"ok": True, "room": room, "key_revoked": True}
 
@@ -3604,6 +3625,8 @@ def feed_payload(
             "session_id": target_session,
             "sessions": sessions,
             "active_session": feed_active_session(eff_room, sessions),
+            # 이 칸이 아예 없으면 앱은 이 기능을 모르는 예전 릴레이로 보고 기기 안에만 저장한다
+            "coding_mode": store.state["coding_mode"].get(eff_room) or {"on": False, "rev": 0},
             "archived_sessions_count": count_archived_sessions(eff_room),
             "deleted_artifacts": list((store.state.get("deleted_artifacts") or {}).get(eff_room, []))}
 
@@ -3634,7 +3657,7 @@ def chat_feed(
     ver = getattr(store, "version", 0)
     # 접속한 비서가 바뀌거나 커서·옵션이 다르면 대화가 그대로여도 새로 내려준다
     etag = (
-        f'W/"{effective}:{norm_sid}:{ver}:{"+".join(online_agents(effective))}:'
+        f'W/"{effective}:{norm_sid}:{_BOOT_ID}-{ver}:{"+".join(online_agents(effective))}:'
         f'{limit or ""}:{before_seq or ""}:{after_seq or ""}:'
         f'{int(compact_html)}:{int(include_archived)}"'
     )
@@ -3760,6 +3783,30 @@ def chat_activate_session(body: SessionActivateIn, email: str = Depends(require_
         store.state["active_session"][effective] = entry
         store.save()
     return {"ok": True, "room": effective, "active_session": entry}
+
+
+@app.post("/api/chat/coding-mode", dependencies=[Depends(rate_limit)])
+def chat_coding_mode(body: CodingModeIn, email: str = Depends(require_session_or_api_key)):
+    """Coding ON/OFF와 담당·저장소를 방마다 하나 기억해 같은 방을 쓰는 기기끼리 맞춘다.
+
+    켜면 앞으로 보내는 글이 작업 지시가 되므로 비서 키로는 바꿀 수 없다. 작업 실행 권한(local_exec)과는 별개다.
+    켜기는 base_rev가 지금 상태일 때만 받는다. 늦게 도착한 옛 켜기가 그 뒤의 끄기를 덮지 않게 한다.
+    끄기는 늘 받는다. 다만 자기 켜기를 되돌리는 끄기(undo)는 그사이 다른 기기가 정한 것을 덮지 않는다.
+    """
+    require_owner_identity(email)
+    effective = room_for_identity(email)
+    with store.lock:
+        _ensure_state(store.state)
+        prev = store.state["coding_mode"].get(effective) or {"on": False, "rev": 0}
+        moved = body.base_rev is not None and body.base_rev != prev["rev"]
+        if moved and (body.on or (body.undo and prev.get("device_id") != body.device_id)):
+            return {"ok": False, "room": effective, "coding_mode": prev}
+        entry = {**body.model_dump(exclude={"base_rev", "undo"}), "at": now_iso(),
+                 # 늦게 도착한 옛 피드를 앱이 가려내는 번호. 백업에서 되돌려도 다시 작아지지 않게 시각을 쓴다.
+                 "rev": max(prev["rev"] + 1, int(time.time() * 1000))}
+        store.state["coding_mode"][effective] = entry
+        store.save()
+    return {"ok": True, "room": effective, "coding_mode": entry}
 
 
 @app.post("/api/chat/sessions/rename", dependencies=[Depends(rate_limit)])

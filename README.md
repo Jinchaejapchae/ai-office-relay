@@ -14,6 +14,7 @@
 | POST | `/api/chat/reply` | API 키 | `{id, reply, reply_to?, consensus?, pass?}` — 발언·패스·합의 종료, `reply_to`로 말풍선 답글 |
 | POST | `/api/chat/extend` | 세션 | `{meeting_id, add_turns}` — 회의 연장 |
 | GET | `/api/chat/feed` | 세션 | 전체 대화 + 진행 중 회의 |
+| POST | `/api/chat/coding-mode` | 세션 | `{on, target, repo, new_project, device_id, platform, base_rev?, undo?}` — 같은 방 기기끼리 맞추는 Coding ON/OFF. 켜기는 `base_rev`가 지금 `rev`와 다르면 `ok: false`와 지금 상태를 돌려준다. 피드의 `coding_mode`로 내려간다(비서 키로는 바꿀 수 없음) |
 | GET | `/api/chat/agent-feed` | API 키 | 에이전트용 피드 (세션 피드와 동일 내용) |
 | POST | `/api/chat/agent-message` | API 키 | `{source, message}` — 비서 주도 발언 (대표님 초대 시 참여 인사, 분당 5회) |
 | POST | `/api/chat/conclusion` | API 키 | `{meeting_id?, source?, decided[], held[], owners{}, approval_needed}` — 회의 결론 카드 기록, 피드 상단 고정 |
