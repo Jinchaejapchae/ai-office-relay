@@ -4747,7 +4747,6 @@ def download_latest_app_release(platform: AppPlatform, _email: str = Depends(req
 # ---------------------------------------------------------------- GitHub 스킬 · MCP 스토어 (방별 관리)
 
 MAX_ROOM_SKILLS = 24
-MAX_ACTIVE_SKILLS_IN_PROMPT = 8
 MAX_SKILL_INSTRUCTIONS_LEN = 1200
 
 CURATED_SKILLS_CATALOG: list[dict] = [
@@ -4916,8 +4915,6 @@ def room_active_skills(room: Optional[str]) -> list[dict]:
             "description": str(sk.get("description") or ""),
             "instructions": str(sk.get("instructions") or "")[:MAX_SKILL_INSTRUCTIONS_LEN],
         })
-        if len(out) >= MAX_ACTIVE_SKILLS_IN_PROMPT:
-            break
     return out
 
 
