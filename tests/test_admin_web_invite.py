@@ -9,20 +9,23 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import main  # noqa: E402
+import auth  # noqa: E402
+import db  # noqa: E402
+import storage  # noqa: E402
 
 
 def _make_client(monkeypatch, tmp_path):
     monkeypatch.setenv("RELAY_SHARED_KEY", "test-admin-key-123456")
     monkeypatch.setenv("ALLOWED_EMAILS", "lee@gmail.com")
     monkeypatch.setenv("STATE_PATH", str(tmp_path / "state.json"))
-    main.store.path = tmp_path / "state.json"
-    main.store.state = main._ensure_state({})
+    db.store.path = tmp_path / "state.json"
+    db.store.state = storage._ensure_state({})
     return TestClient(main.app)
 
 
 def test_admin_session_can_invite_by_email_only_and_list_rooms(monkeypatch, tmp_path):
     client = _make_client(monkeypatch, tmp_path)
-    lee_tok = main.make_session_token("lee@gmail.com")
+    lee_tok = auth.make_session_token("lee@gmail.com")
     lee_hdr = {"Authorization": f"Bearer {lee_tok}"}
 
     r = client.post("/api/admin/rooms", json={"owner_email": "Friend.Kim@Gmail.com"}, headers=lee_hdr)
@@ -43,7 +46,7 @@ def test_admin_session_can_invite_by_email_only_and_list_rooms(monkeypatch, tmp_
     assert rooms["friend-kim"]["owner_email"] == "friend.kim@gmail.com"
 
     # Invited family user session is strictly forbidden from admin endpoints
-    fam_tok = main.make_session_token("friend.kim@gmail.com")
+    fam_tok = auth.make_session_token("friend.kim@gmail.com")
     fam_hdr = {"Authorization": f"Bearer {fam_tok}"}
     assert client.get("/api/admin/rooms", headers=fam_hdr).status_code == 403
     assert client.post("/api/admin/rooms", json={"owner_email": "other@gmail.com"}, headers=fam_hdr).status_code == 403

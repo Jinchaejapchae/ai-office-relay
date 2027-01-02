@@ -13,6 +13,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import main  # noqa: E402
+import conversation  # noqa: E402
+import db  # noqa: E402
+import sessions  # noqa: E402
 from sqlite_store import SQLiteStore  # noqa: E402
 
 
@@ -22,9 +25,9 @@ def _make_sqlite_client(tmp_path: Path, monkeypatch) -> tuple[TestClient, SQLite
     monkeypatch.setenv("RATE_LIMIT_PER_MIN", "10000")
     monkeypatch.setenv("STATE_BACKEND", "sqlite")
     monkeypatch.setenv("STATE_PATH", str(tmp_path / "state.json"))
-    st = main.make_store()
+    st = db.make_store()
     assert isinstance(st, SQLiteStore)
-    monkeypatch.setattr(main, "store", st)
+    monkeypatch.setattr(db, "store", st)
     return TestClient(main.app), st
 
 
@@ -82,7 +85,7 @@ def test_stage1_cursor_pagination_before_seq_and_after_seq_delta(tmp_path: Path,
     with st.lock:
         for idx in range(1, 13):
             st.state["items"].append(
-                main.new_item(
+                conversation.new_item(
                     message=f"메시지 #{idx}",
                     source="web",
                     status="done",
@@ -195,7 +198,7 @@ def test_stage4_session_auto_archive_and_manual_toggle(tmp_path: Path, monkeypat
     # Backdate session to 45 days ago -> auto-archived out of default sidebar
     old_ts = (datetime.now(timezone.utc) - timedelta(days=45)).isoformat()
     with st.lock:
-        for s in main.ensure_room_sessions("alpha"):
+        for s in sessions.ensure_room_sessions("alpha"):
             if s["id"] == sid:
                 s["updated_at"] = old_ts
         st.save()

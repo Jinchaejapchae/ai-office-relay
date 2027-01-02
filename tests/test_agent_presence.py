@@ -1,15 +1,17 @@
 """새 세션에서도 비서 접속 상태가 맞게 보이는지 테스트."""
 
-import main
+import agent_status  # noqa: E402
+import db  # noqa: E402
+import time  # noqa: E402
 import pytest
 from test_role_keys_limits import ADMIN, client, make_room  # noqa: F401
 
 
 @pytest.fixture(autouse=True)
 def clean_presence():
-    main._agent_presence.clear()
+    agent_status._agent_presence.clear()
     yield
-    main._agent_presence.clear()
+    agent_status._agent_presence.clear()
 
 
 def poll(client, source, headers=ADMIN):
@@ -36,7 +38,7 @@ def test_new_session_shows_polling_agents_connected(client):
 
 def test_stopped_agent_expires_and_etag_changes(client, monkeypatch):
     clock = [1000.0]
-    monkeypatch.setattr(main.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     before = feed(client).headers["etag"]
     poll(client, "claude")
     r = feed(client, etag=before)
@@ -45,7 +47,7 @@ def test_stopped_agent_expires_and_etag_changes(client, monkeypatch):
     clock[0] += 30
     poll(client, "claude")
     assert feed(client, etag=r.headers["etag"]).status_code == 304
-    clock[0] += main.PRESENCE_IDLE_SECONDS + 1
+    clock[0] += agent_status.PRESENCE_IDLE_SECONDS + 1
     gone = feed(client, etag=r.headers["etag"])
     assert gone.status_code == 200
     assert "claude" not in gone.json()["agent_status"]
@@ -53,13 +55,13 @@ def test_stopped_agent_expires_and_etag_changes(client, monkeypatch):
 
 def test_working_agent_stays_connected_longer(client, monkeypatch):
     clock = [1000.0]
-    monkeypatch.setattr(main.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     client.post("/api/chat/send", headers=ADMIN,
                 json={"message": "오래 걸리는 일", "participants": ["claude"]})
     poll(client, "claude")
-    clock[0] += main.PRESENCE_IDLE_SECONDS + 1
+    clock[0] += agent_status.PRESENCE_IDLE_SECONDS + 1
     assert feed(client).json()["agent_status"]["claude"]["status"] == "ok"
-    clock[0] += main.PRESENCE_BUSY_SECONDS
+    clock[0] += agent_status.PRESENCE_BUSY_SECONDS
     assert "claude" not in feed(client).json()["agent_status"]
 
 
@@ -81,7 +83,7 @@ def test_reported_quota_wins_over_presence(client):
     # 화면용 값이 저장된 상태를 바꾸지 않는다
     poll(client, "gemini")
     feed(client)
-    assert "gemini" not in main.store.state["agent_status"]["lee"]
+    assert "gemini" not in db.store.state["agent_status"]["lee"]
 
 
 def test_offline_report_shows_until_next_poll(client):
@@ -95,9 +97,9 @@ def test_offline_report_shows_until_next_poll(client):
 
 def test_old_ok_report_expires(client, monkeypatch):
     clock = [1000.0]
-    monkeypatch.setattr(main.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     client.post("/api/chat/agent-status", headers=ADMIN,
                 json={"source": "gemini", "status": "ok"})
     assert feed(client).json()["agent_status"]["gemini"]["status"] == "ok"
-    clock[0] += main.PRESENCE_IDLE_SECONDS + 1
+    clock[0] += agent_status.PRESENCE_IDLE_SECONDS + 1
     assert "gemini" not in feed(client).json()["agent_status"]

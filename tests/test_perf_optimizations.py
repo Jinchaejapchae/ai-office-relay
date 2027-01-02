@@ -7,6 +7,9 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import main as relay
+import db  # noqa: E402
+import events  # noqa: E402
+import storage  # noqa: E402
 
 
 def _client(tmp_path, monkeypatch):
@@ -14,7 +17,7 @@ def _client(tmp_path, monkeypatch):
     monkeypatch.setenv("RELAY_SHARED_KEY", "test-key")
     monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    relay.store = relay.FileStore(tmp_path / "state.json", relay._store_notify)
+    db.store = storage.FileStore(tmp_path / "state.json", db._store_notify)
     return TestClient(relay.app)
 
 
@@ -60,19 +63,19 @@ def test_ack_does_not_broadcast_sse_storm(tmp_path, monkeypatch):
     item_id = pend[0]["id"]
     c.post("/api/chat/reply", headers=h, json={"id": item_id, "reply": "답변 완료"})
 
-    seq_before = relay.event_hub._seq
-    ver_before = relay.store.version
+    seq_before = events.event_hub._seq
+    ver_before = db.store.version
 
     # First ack persists acked=True silently (no SSE storm, no version bump)
     r1 = c.post("/api/chat/ack", headers=h, json={"ids": [item_id]})
     assert r1.status_code == 200
-    assert relay.event_hub._seq == seq_before
-    assert relay.store.version == ver_before
+    assert events.event_hub._seq == seq_before
+    assert db.store.version == ver_before
 
     # Second duplicate ack is a pure no-op
     r2 = c.post("/api/chat/ack", headers=h, json={"ids": [item_id]})
     assert r2.status_code == 200
-    assert relay.event_hub._seq == seq_before
+    assert events.event_hub._seq == seq_before
 
 
 def test_gzip_compresses_large_feed_response(tmp_path, monkeypatch):

@@ -15,6 +15,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from fastapi.testclient import TestClient  # noqa: E402
 
 import main as relay  # noqa: E402
+import agents_api  # noqa: E402
+import attachments  # noqa: E402
+import auth  # noqa: E402
+import db  # noqa: E402
+import storage  # noqa: E402
 
 
 def _reset_state(monkeypatch, tmp_path):
@@ -23,10 +28,10 @@ def _reset_state(monkeypatch, tmp_path):
     monkeypatch.setenv("RATE_LIMIT_PER_MIN", "10000")
     monkeypatch.delenv("ROOM_API_KEYS", raising=False)
     monkeypatch.delenv("ROOM_BY_EMAIL", raising=False)
-    monkeypatch.setattr(relay, "store", relay.FileStore(str(tmp_path / "state.json"), relay._store_notify))
-    monkeypatch.setattr(relay, "attachments_store", relay.FileAttachments(str(tmp_path / "attachments.json")))
-    relay._agent_message_rate.clear()
-    relay._rate.clear()
+    monkeypatch.setattr(db, "store", storage.FileStore(str(tmp_path / "state.json"), db._store_notify))
+    monkeypatch.setattr(db, "attachments_store", attachments.FileAttachments(str(tmp_path / "attachments.json")))
+    agents_api._agent_message_rate.clear()
+    auth._rate.clear()
     return TestClient(relay.app)
 
 

@@ -9,6 +9,12 @@ import pytest
 
 import common  # noqa: E402
 import main
+from a2a import A2A_MAX_TEXT  # noqa: E402
+import accounts  # noqa: E402
+import attachments  # noqa: E402
+import auth  # noqa: E402
+import db  # noqa: E402
+import storage  # noqa: E402
 from sqlite_store import SQLiteStore
 from test_role_keys_limits import ADMIN, client, make_room  # noqa: F401
 
@@ -33,7 +39,7 @@ def test_agent_key_cannot_speak_as_owner_through_a2a(client):
     agent, owner = key(room["agent_api_key"]), key(room["owner_api_key"])
     for method in ("message/send", "tasks/send"):
         assert a2a(client, agent, method, a2a_text("승인"))["error"]["code"] == -32003
-    assert not [i for i in main.store.state["items"] if i["source"] == "web"]
+    assert not [i for i in db.store.state["items"] if i["source"] == "web"]
 
     task = a2a(client, owner, "message/send", a2a_text("안녕"))["result"]
     assert a2a(client, agent, "tasks/cancel", {"id": task["id"]})["error"]["code"] == -32003
@@ -41,7 +47,7 @@ def test_agent_key_cannot_speak_as_owner_through_a2a(client):
 
 
 def test_a2a_limits_text_and_task_id(client):
-    long_text = "가" * (main.A2A_MAX_TEXT + 1)
+    long_text = "가" * (A2A_MAX_TEXT + 1)
     assert a2a(client, ADMIN, "message/send", a2a_text(long_text))["error"]["code"] == -32602
     task = a2a(client, ADMIN, "message/send", a2a_text("안녕", id="x" * 5000))["result"]
     assert len(task["id"]) <= 64
@@ -107,12 +113,12 @@ def test_deleted_attachment_reaches_delta_feed(client):
 def test_admin_viewing_guest_room_does_not_become_its_owner(client, monkeypatch):
     monkeypatch.setenv("ALLOWED_EMAILS", "boss@example.com")
     make_room(client, "alice")
-    boss = {"Authorization": f"Bearer {main.make_session_token('boss@example.com')}"}
+    boss = {"Authorization": f"Bearer {auth.make_session_token('boss@example.com')}"}
     seen = client.get("/api/chat/feed", headers=boss, params={"room": "alice"}).json()
     assert seen["room"] == "alice"
     assert seen["owner_name"] != "boss"
     client.post("/api/chat/profile/nickname", headers=boss, json={"nickname": "", "room": "alice"})
-    assert not (main.store.state["room_nicknames"].get("alice") or {}).get("google_id")
+    assert not (db.store.state["room_nicknames"].get("alice") or {}).get("google_id")
     assert client.get("/api/chat/feed", headers=boss).json()["owner_name"] == "boss"
 
 
@@ -120,8 +126,8 @@ def test_admin_viewing_guest_room_does_not_become_its_owner(client, monkeypatch)
 
 def open_store(folder):
     return SQLiteStore(folder / "state.db", legacy_json_path=folder / "state.json",
-                       ensure_state_fn=main._ensure_state, trim_fn=main._trim,
-                       empty_state_fn=main._empty_state)
+                       ensure_state_fn=storage._ensure_state, trim_fn=storage._trim,
+                       empty_state_fn=storage._empty_state)
 
 
 def item(n, **extra):
@@ -226,13 +232,13 @@ def test_html_copy_goes_away_with_its_message(tmp_path):
 # ---------------------------------------------------------------- 첨부와 요청 제한
 
 def test_attachment_bytes_live_on_disk_not_in_memory(tmp_path):
-    store = main.FileAttachments(str(tmp_path / "attachments.json"))
+    store = attachments.FileAttachments(str(tmp_path / "attachments.json"))
     row = {"id": "../../evil", "filename": "a.bin", "content_type": "x/y", "size": 5, "room": "lee"}
     store.put(row, b"12345")
     assert "data" not in store.rows["../../evil"]
     blobs = list((tmp_path / "attachments").iterdir())
     assert len(blobs) == 1
-    again = main.FileAttachments(str(tmp_path / "attachments.json"))
+    again = attachments.FileAttachments(str(tmp_path / "attachments.json"))
     assert again.get("../../evil")[1] == b"12345"
     assert again.delete("../../evil") and not list((tmp_path / "attachments").iterdir())
 
@@ -240,31 +246,31 @@ def test_attachment_bytes_live_on_disk_not_in_memory(tmp_path):
 def test_attachments_saved_the_old_way_still_open(tmp_path):
     (tmp_path / "attachments.json").write_text(json.dumps(
         {"a": {"id": "a", "filename": "a", "size": 2, "room": "lee", "data": "aGk="}}), encoding="utf-8")
-    assert main.FileAttachments(str(tmp_path / "attachments.json")).get("a")[1] == b"hi"
+    assert attachments.FileAttachments(str(tmp_path / "attachments.json")).get("a")[1] == b"hi"
 
 
 def test_idle_rate_buckets_are_dropped(client, monkeypatch):
-    monkeypatch.setattr(main, "_RATE_MAX_BUCKETS", 10)
-    monkeypatch.setattr(main, "_rate_pruned_at", 0.0)
+    monkeypatch.setattr(auth, "_RATE_MAX_BUCKETS", 10)
+    monkeypatch.setattr(auth, "_rate_pruned_at", 0.0)
     old = time.time() - 120
     for n in range(50):
-        main._rate[f"9.9.9.9:/nope/{n}"].append(old)
-    main._rate["busy"].append(time.time())
+        auth._rate[f"9.9.9.9:/nope/{n}"].append(old)
+    auth._rate["busy"].append(time.time())
     client.get("/.well-known/agent.json")
-    assert "busy" in main._rate and not [k for k in main._rate if k.startswith("9.9.9.9")]
+    assert "busy" in auth._rate and not [k for k in auth._rate if k.startswith("9.9.9.9")]
 
 
 def test_long_ids_are_not_kept_in_memory():
     common._clean_short_id.cache_clear()
-    assert main.normalize_session_id("A" * 5000) == "a" * 40
-    assert main.normalize_room("B" * 5000) == "b" * 32
+    assert common.normalize_session_id("A" * 5000) == "a" * 40
+    assert common.normalize_room("B" * 5000) == "b" * 32
     assert common._clean_short_id.cache_info().currsize == 0
-    assert main.normalize_room(" Wife! ") == "wife" and main.normalize_room(None) == main.DEFAULT_ROOM
+    assert common.normalize_room(" Wife! ") == "wife" and common.normalize_room(None) == common.DEFAULT_ROOM
     assert common._clean_short_id.cache_info().currsize == 2
 
 
 def test_scan_never_lowers_a_number_taken_meanwhile():
-    state = main._empty_state()
+    state = storage._empty_state()
 
     class Late(dict):
         def setdefault(self, key, default=None):
@@ -273,7 +279,7 @@ def test_scan_never_lowers_a_number_taken_meanwhile():
 
     state["items"] = [Late(id="a", seq=1, display_seq=1)]
     state["next_seq"] = 2
-    main._ensure_state(state)
+    storage._ensure_state(state)
     assert state["next_seq"] == 50
 
 
@@ -290,7 +296,7 @@ def test_ended_agenda_meeting_reaches_delta_feed_after_a_clear(client):
 
 def test_owner_visit_repairs_a_wrong_saved_name(client, monkeypatch):
     monkeypatch.setenv("ROOM_BY_EMAIL", "guest@example.com:alice")
-    main.store.state["room_nicknames"]["alice"] = {"google_id": "boss", "nickname": ""}
-    guest = {"Authorization": f"Bearer {main.make_session_token('guest@example.com')}"}
+    db.store.state["room_nicknames"]["alice"] = {"google_id": "boss", "nickname": ""}
+    guest = {"Authorization": f"Bearer {auth.make_session_token('guest@example.com')}"}
     client.get("/api/chat/feed", headers=guest)
-    assert main.owner_display_name("alice") == "guest"
+    assert accounts.owner_display_name("alice") == "guest"

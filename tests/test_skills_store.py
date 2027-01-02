@@ -9,6 +9,10 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import main  # noqa: E402
+import db  # noqa: E402
+import fastapi  # noqa: E402
+import skills  # noqa: E402
+import storage  # noqa: E402
 import skill_catalog  # noqa: E402
 
 
@@ -16,8 +20,8 @@ def _make_client(monkeypatch, tmp_path):
     monkeypatch.setenv("RELAY_SHARED_KEY", "test-admin-key-123456")
     monkeypatch.setenv("ALLOWED_EMAILS", "lee@gmail.com")
     monkeypatch.setenv("STATE_PATH", str(tmp_path / "state.json"))
-    main.store.path = tmp_path / "state.json"
-    main.store.state = main._ensure_state({})
+    db.store.path = tmp_path / "state.json"
+    db.store.state = storage._ensure_state({})
     return TestClient(main.app)
 
 
@@ -53,7 +57,7 @@ def test_skills_catalog_install_toggle_delete_and_isolation(monkeypatch, tmp_pat
     # Mock GitHub SKILL.md fetcher so tests run offline deterministically
     async def fake_fetch(url_or_repo: str) -> dict:
         if "evil.example" in url_or_repo:
-            raise main.HTTPException(status_code=422, detail="GitHub 주소만 허용됩니다")
+            raise fastapi.HTTPException(status_code=422, detail="GitHub 주소만 허용됩니다")
         return {
             "id": "gh-owner-cool-skill",
             "name": "Cool Research Skill",
@@ -63,7 +67,7 @@ def test_skills_catalog_install_toggle_delete_and_isolation(monkeypatch, tmp_pat
             "kind": "skill",
         }
 
-    monkeypatch.setattr(main, "fetch_github_skill", fake_fetch)
+    monkeypatch.setattr(skills, "fetch_github_skill", fake_fetch)
 
     # Install curated skill in wife room
     curated_skill_id = next(item["id"] for item in body0["catalog"] if item["kind"] == "skill")
@@ -131,7 +135,7 @@ def test_parse_github_skill_urls_rejects_non_github():
         try:
             skill_catalog._candidate_github_raw_urls(bad)
             raise AssertionError(f"Should reject {bad}")
-        except main.HTTPException as exc:
+        except fastapi.HTTPException as exc:
             assert exc.status_code == 422
 
 
@@ -169,7 +173,7 @@ def test_flow_nano_banana_curated_skill_and_prompt_budget(monkeypatch, tmp_path)
 def test_every_enabled_skill_reaches_the_assistant(monkeypatch, tmp_path):
     client = _make_client(monkeypatch, tmp_path)
     admin_hdr = {"X-API-Key": "test-admin-key-123456"}
-    ids = [item["id"] for item in main.CURATED_SKILLS_CATALOG]
+    ids = [item["id"] for item in skill_catalog.CURATED_SKILLS_CATALOG]
     assert len(ids) > 8
     for sid in ids:
         assert client.post("/api/chat/skills/install", json={"catalog_id": sid}, headers=admin_hdr).status_code == 200

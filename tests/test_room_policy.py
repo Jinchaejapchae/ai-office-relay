@@ -10,15 +10,17 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import main  # noqa: E402
+import db  # noqa: E402
+import storage  # noqa: E402
 
 
 def _make_client(monkeypatch, tmp_path):
     monkeypatch.setenv("RELAY_SHARED_KEY", "test-admin-key-123456")
     monkeypatch.setenv("STATE_PATH", str(tmp_path / "state.json"))
-    main.store.path = tmp_path / "state.json"
-    main.store.state = main._ensure_state({})
-    main.attachments_store.base_dir = tmp_path / "attachments"
-    main.attachments_store.base_dir.mkdir(parents=True, exist_ok=True)
+    db.store.path = tmp_path / "state.json"
+    db.store.state = storage._ensure_state({})
+    db.attachments_store.base_dir = tmp_path / "attachments"
+    db.attachments_store.base_dir.mkdir(parents=True, exist_ok=True)
     return TestClient(main.app)
 
 
@@ -93,5 +95,5 @@ def test_upload_attachment_to_target_room_and_isolation(monkeypatch, tmp_path):
         headers=owner_hdr,
     )
     assert up2.status_code == 200
-    row2 = main.attachments_store.get(up2.json()["attachment"]["id"])
+    row2 = db.attachments_store.get(up2.json()["attachment"]["id"])
     assert row2 is not None and row2[0]["room"] == "fairyeo23"

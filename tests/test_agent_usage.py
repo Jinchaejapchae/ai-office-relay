@@ -2,7 +2,8 @@
 
 from datetime import datetime, timedelta, timezone
 
-import main
+import common  # noqa: E402
+import db  # noqa: E402
 from test_role_keys_limits import ADMIN, client, make_room  # noqa: F401
 
 
@@ -46,8 +47,8 @@ def test_usage_rejects_bad_values_and_hides_stale(client):
                       json={"source": "claude", "limits": [{"window": "five_hour", "used_percent": 140}]})
     assert bad.status_code == 422
     client.post("/api/chat/agent-usage", headers=ADMIN, json={"source": "gemini", "today": {"calls": 1}})
-    room = main.normalize_room(main.DEFAULT_ROOM)
-    main.store.state["agent_usage"][room]["gemini"]["updated_at"] = "2020-01-01T00:00:00+00:00"
+    room = common.normalize_room(common.DEFAULT_ROOM)
+    db.store.state["agent_usage"][room]["gemini"]["updated_at"] = "2020-01-01T00:00:00+00:00"
     assert "gemini" not in feed(client)["agent_usage"]
 
 

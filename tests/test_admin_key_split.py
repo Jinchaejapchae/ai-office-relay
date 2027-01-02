@@ -14,6 +14,11 @@ os.environ.pop("DATABASE_URL", None)
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import main  # noqa: E402
+import agents_api  # noqa: E402
+import attachments  # noqa: E402
+import auth  # noqa: E402
+import db  # noqa: E402
+import storage  # noqa: E402
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
@@ -30,10 +35,10 @@ def client(tmp_path, monkeypatch):
     monkeypatch.delenv("ROOM_API_KEYS", raising=False)
     monkeypatch.delenv("ROOM_BY_EMAIL", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    main.store = main.FileStore(str(tmp_path / "state.json"), main._store_notify)
-    main.attachments_store = main.FileAttachments(str(tmp_path / "attachments.json"))
-    main._agent_message_rate.clear()
-    main._rate.clear()
+    db.store = storage.FileStore(str(tmp_path / "state.json"), db._store_notify)
+    db.attachments_store = attachments.FileAttachments(str(tmp_path / "attachments.json"))
+    agents_api._agent_message_rate.clear()
+    auth._rate.clear()
     return TestClient(main.app)
 
 

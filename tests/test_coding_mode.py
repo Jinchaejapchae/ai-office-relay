@@ -4,6 +4,10 @@ import pytest
 from test_sessions import _client
 
 import main as relay
+import db  # noqa: E402
+import feed  # noqa: E402
+import storage  # noqa: E402
+import time  # noqa: E402
 from sqlite_store import SQLiteStore
 
 MAC, PHONE = "mac-device-1", "phone-device-1"
@@ -41,7 +45,7 @@ def test_shared_in_room_and_all_sessions_but_not_other_rooms(tmp_path, monkeypat
 
 def test_rev_always_grows(tmp_path, monkeypatch):
     c = _client(tmp_path, monkeypatch)
-    monkeypatch.setattr(relay.time, "time", lambda: 1_800_000_000.0)
+    monkeypatch.setattr(time, "time", lambda: 1_800_000_000.0)
     revs = [_set(c, OWNER, on=on).json()["coding_mode"]["rev"] for on in (True, False, True)]
     assert revs == sorted(set(revs))
 
@@ -93,7 +97,7 @@ def test_reinvited_room_starts_off(tmp_path, monkeypatch):
 def test_restart_never_answers_304_for_old_feed(tmp_path, monkeypatch):
     c = _client(tmp_path, monkeypatch)
     etag = c.get("/api/chat/feed", headers=OWNER).headers["ETag"]
-    monkeypatch.setattr(relay, "_BOOT_ID", "restarted")  # 같은 version 번호로 다시 시작한 릴레이
+    monkeypatch.setattr(feed, "_BOOT_ID", "restarted")  # 같은 version 번호로 다시 시작한 릴레이
     assert c.get("/api/chat/feed", headers={**OWNER, "If-None-Match": etag}).status_code == 200
 
 
@@ -103,11 +107,11 @@ def test_survives_restart(tmp_path, monkeypatch, kind):
 
     def make():
         if kind == "json":
-            return relay.FileStore(tmp_path / "s.json")
-        return SQLiteStore(tmp_path / "s.db", ensure_state_fn=relay._ensure_state, trim_fn=relay._trim,
+            return storage.FileStore(tmp_path / "s.json")
+        return SQLiteStore(tmp_path / "s.db", ensure_state_fn=storage._ensure_state, trim_fn=storage._trim,
                            empty_state_fn=dict)
 
-    relay.store = make()
+    db.store = make()
     saved = _set(c, OWNER, repo="A").json()["coding_mode"]
-    relay.store = make()
+    db.store = make()
     assert _get(c, OWNER) == saved

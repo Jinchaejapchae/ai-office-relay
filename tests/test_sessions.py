@@ -3,6 +3,8 @@
 from fastapi.testclient import TestClient
 
 import main as relay
+import db  # noqa: E402
+import storage  # noqa: E402
 
 
 def _client(tmp_path, monkeypatch):
@@ -11,7 +13,7 @@ def _client(tmp_path, monkeypatch):
     monkeypatch.setenv("ROOM_API_KEYS", "wife:wife-key")
     monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    relay.store = relay.FileStore(tmp_path / "state.json", relay._store_notify)
+    db.store = storage.FileStore(tmp_path / "state.json", db._store_notify)
     return TestClient(relay.app)
 
 
