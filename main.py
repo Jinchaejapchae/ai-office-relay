@@ -20,7 +20,6 @@
 
 import asyncio
 import base64
-import contextlib
 import difflib
 import hashlib
 import hmac
@@ -29,7 +28,6 @@ import json
 import os
 import re
 import secrets
-import shutil
 import threading
 import time
 import uuid
@@ -46,12 +44,17 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
+from attachments import (
+    FileAttachments, PostgresAttachments, attachment_context, attachment_kind, attachment_meta,
+    attachment_token,
+)
 from common import (
     AGENTS, ATTACHMENT_LIMITS, ATTACHMENT_TOTAL_LIMIT, DEFAULT_ROOM, DEFAULT_SESSION_ID,
-    DEFAULT_SESSION_TITLE, DEFAULT_TURNS, KST, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ITEMS,
-    MAX_TURNS, MB, NAMES, SESSION_TTL_SECONDS, env, find_mentions, item_room, item_session_id,
-    normalize_room, normalize_session_id, now_iso,
+    DEFAULT_SESSION_TITLE, DEFAULT_TURNS, KST, MAX_ATTACHMENTS_PER_MESSAGE, MAX_TURNS, MB,
+    NAMES, SESSION_TTL_SECONDS, env, env_int, find_mentions, item_room, item_session_id,
+    kst_day, normalize_room, normalize_session_id, now_iso, session_secret,
 )
+from events import event_hub
 from schemas import (
     AckIn, AgendaDeleteIn, AgendaIn, AgendaStatusIn, AgentKeyIn, AgentMessageIn, AgentStatusIn,
     AgentUsageIn, CancelIn, ClaimIn, CodingModeIn, ConclusionIn, EndIn, ExtendIn, GoogleAuthIn,
@@ -62,6 +65,8 @@ from skill_catalog import (
     CURATED_SKILLS_CATALOG, MAX_ROOM_SKILLS, MAX_SKILL_INSTRUCTIONS_LEN, _CURATED_BY_ID,
     fetch_github_skill,
 )
+from sqlite_store import SQLiteStore
+from storage import FileStore, PostgresStore, _empty_state, _ensure_state, _trim
 
 _APPROVAL_WAIT_MARKERS = (
     "로컬 작업 승인 대기",
@@ -143,349 +148,11 @@ def allowed_emails() -> set[str]:
     return {e.strip().lower() for e in env("ALLOWED_EMAILS").split(",") if e.strip()}
 
 
-_warned_session_secret = False
-
-
-def session_secret() -> bytes:
-    """로그인 토큰·첨부 링크 서명 키.
-
-    SESSION_SECRET이 없으면 예전처럼 RELAY_SHARED_KEY를 쓰는데, 그러면 공용 키를 가진
-    누구나 아무 이메일의 로그인 토큰을 만들 수 있다. 바꾸면 기존 로그인과 예전 첨부
-    링크가 한 번 끊기므로 자동으로 바꾸지 않고 경고만 남긴다.
-    """
-    global _warned_session_secret
-    secret = env("SESSION_SECRET")
-    if not secret:
-        if not _warned_session_secret:
-            _warned_session_secret = True
-            print("[경고] SESSION_SECRET이 없어 RELAY_SHARED_KEY로 로그인 토큰을 서명합니다. "
-                  "공용 키를 가진 쪽이 로그인 토큰을 만들 수 있으니 SESSION_SECRET을 따로 넣어 주세요.",
-                  flush=True)
-        secret = env("RELAY_SHARED_KEY")
-    return secret.encode()
-
-
 # store.version은 켤 때마다 1부터 센다. 재시작 전과 번호가 겹쳐 앱이 옛 피드를 새것으로 알지 않게 ETag에 붙인다.
 _BOOT_ID = secrets.token_hex(4)
 
 
-# ---------------------------------------------------------------- 상태 저장
-
-def _empty_state() -> dict:
-    return {"items": [], "meetings": {}, "agendas": [], "rooms": {},
-            "agent_status": {}, "agent_usage": {},
-            "cleared_before_seq": 0, "cleared_at": None, "next_seq": 1,
-            "guide_downloads": {"total": 0, "days": {}}}
-
-
-def env_int(name: str, default: int) -> int:
-    try:
-        return max(1, int(env(name, str(default))))
-    except ValueError:
-        return default
-
-
-# 마지막으로 전체를 훑은 items 목록과 그때의 길이. 피드 한 번에 여러 번 불려도 한 번만 훑는다.
-_ensured_items: tuple[Optional[list], int] = (None, -1)
-
-
-def _ensure_state(state: dict) -> dict:
-    """기존 저장 데이터 마이그레이션. 원본은 보존하고 새 필드만 채운다."""
-    state.setdefault("items", [])
-    state.setdefault("meetings", {})
-    state.setdefault("agendas", [])
-    # 멀티룸 레지스트리: {room: {key_hash, owner_email, created_at}}
-    # 방 키 원문은 저장하지 않고 sha256 해시만 둔다.
-    if not isinstance(state.get("rooms"), dict):
-        state["rooms"] = {}
-    # 비서 상태: {room: {source: {status, reset_at, updated_at}}}
-    if not isinstance(state.get("agent_status"), dict):
-        state["agent_status"] = {}
-    # 모델 사용량: {room: {source: {today, this_month, limits, limits_at, updated_at}}}
-    if not isinstance(state.get("agent_usage"), dict):
-        state["agent_usage"] = {}
-    state.setdefault("sessions_by_room", {})
-    # 마지막으로 연 세션: {room: {session_id, device_id, platform, at}}
-    if not isinstance(state.get("active_session"), dict):
-        state["active_session"] = {}
-    # Coding ON/OFF: {room: {on, target, repo, new_project, device_id, platform, at, rev}}
-    if not isinstance(state.get("coding_mode"), dict):
-        state["coding_mode"] = {}
-    if not isinstance(state.get("push_subs"), list):
-        state["push_subs"] = []
-    # 로그아웃한 로그인 토큰: {서명의 sha256: 원래 만료 시각}
-    if not isinstance(state.get("revoked_sessions"), dict):
-        state["revoked_sessions"] = {}
-    if not isinstance(state.get("room_policies"), dict):
-        state["room_policies"] = {}
-    if not isinstance(state.get("room_skills"), dict):
-        state["room_skills"] = {}
-    if not isinstance(state.get("room_nicknames"), dict):
-        state["room_nicknames"] = {}
-    if not isinstance(state.get("deleted_artifacts"), dict):
-        state["deleted_artifacts"] = {}
-    state.setdefault("cleared_by_session", {})
-    state.setdefault("cleared_before_seq", 0)
-    state.setdefault("cleared_at", None)
-    # 설치 가이드 PDF 다운로드 카운터(공개 집계). 기존 저장 데이터에는 없을 수 있다.
-    downloads = state.setdefault("guide_downloads", {"total": 0, "days": {}})
-    if not isinstance(downloads, dict):
-        downloads = state["guide_downloads"] = {"total": 0, "days": {}}
-    try:
-        downloads["total"] = int(downloads.get("total") or 0)
-    except (TypeError, ValueError):
-        downloads["total"] = 0
-    if not isinstance(downloads.get("days"), dict):
-        downloads["days"] = {}
-    global _ensured_items
-    items = state["items"]
-    count = len(items)
-    if not state.get("next_seq") or _ensured_items[0] is not items or _ensured_items[1] != count:
-        next_seq = state.get("next_seq") or 1
-        for idx, item in enumerate(items, start=1):
-            item.setdefault("seq", idx)
-            item.setdefault("display_seq", item["seq"])
-            item.setdefault("reply_to", None)
-            item.setdefault("reply_quote", None)
-            item.setdefault("agenda_id", None)
-            item.setdefault("attachments", [])
-            item.setdefault("session_id", DEFAULT_SESSION_ID)
-            next_seq = max(next_seq, item["display_seq"] + 1, item["seq"] + 1)
-        # 피드는 잠금 없이 여기로 온다. 훑는 사이 다른 요청이 올린 번호를 낮추면 같은 번호가 두 번 나간다.
-        if next_seq > (state.get("next_seq") or 0):
-            state["next_seq"] = next_seq
-        _ensured_items = (items, count)
-    for agenda in state["agendas"]:
-        agenda.setdefault("status", "waiting")
-        agenda.setdefault("meeting_id", None)
-        agenda.setdefault("invitees", [])
-        # 목록에서 지우기(soft delete): 데이터는 보존하고 표시만 숨긴다
-        agenda.setdefault("hidden", False)
-        agenda.setdefault("hidden_at", None)
-    return state
-
-
-def _trim(state: dict) -> None:
-    """방별 상한 초과 시 오래된 done+acked부터 정리. pending은 절대 지우지 않는다.
-
-    한 방의 대화가 다른 방 항목을 밀어내지 않도록 방 단위로 센다.
-    """
-    by_room: dict[str, list[dict]] = {}
-    for i in state["items"]:
-        by_room.setdefault(item_room(i), []).append(i)
-    max_items = env_int("ROOM_MAX_ITEMS", MAX_ITEMS)
-    drop_ids = set()
-    for room_items in by_room.values():
-        if len(room_items) > max_items:
-            removable = [i for i in room_items
-                         if i["status"] == "done" and i.get("acked")]
-            excess = len(room_items) - max_items
-            drop_ids.update(i["id"] for i in removable[:excess])
-    if drop_ids:
-        state["items"] = [i for i in state["items"] if i["id"] not in drop_ids]
-
-
-class FileStore:
-    """JSON 파일 원자적 저장 (DATABASE_URL 없을 때 폴백)."""
-
-    backend = "file"
-
-    def __init__(self, path: str):
-        self.path = Path(path)
-        self.lock = threading.Lock()
-        self.version = 1
-        self._backup_day = ""
-        self._backup_retry_at = 0.0
-        self.backup_dir = self.path.parent / "backups"
-        self.state = _empty_state()
-        if self.path.exists() or self._backups():
-            try:
-                self.state = self._load(self.path)
-            except (ValueError, OSError) as exc:
-                # 빈 상태로 시작하면 다음 저장이 남은 데이터까지 덮어쓴다. 멈추고 복구 방법을 알린다.
-                backup = next((b for b in reversed(self._backups()) if self._readable(b)), None)
-                hint = f"최근 백업: {backup}" if backup else "백업 없음"
-                raise RuntimeError(
-                    f"대화 저장 파일을 읽을 수 없어 시작을 멈췄습니다: {self.path} ({exc}). "
-                    f"{hint}. 먼저 서비스를 멈추고(stop), 원본을 다른 이름으로 옮기고 백업을 {self.path}로 복사한 뒤 시작하세요. "
-                    f"빈 방으로 새로 시작하려면 {self.backup_dir} 폴더도 옮기세요."
-                ) from exc
-        _ensure_state(self.state)
-
-    def _backups(self) -> list[Path]:
-        return sorted(self.backup_dir.glob(f"{self.path.stem}-????-??-??.json"))
-
-    @staticmethod
-    def _load(path: Path) -> dict:
-        """읽어서 쓸 수 있는 상태를 돌려준다. 내용이 깨졌으면 ValueError."""
-        try:
-            state = json.loads(path.read_text(encoding="utf-8"))
-            if not (isinstance(state, dict) and isinstance(state.get("items", []), list)
-                    and isinstance(state.get("meetings", {}), dict)):
-                raise ValueError("형식이 다름")
-            return _ensure_state(state)
-        except (TypeError, AttributeError, KeyError, RecursionError) as exc:
-            raise ValueError(f"형식이 다름: {exc}") from exc
-
-    def _readable(self, path: Path) -> bool:
-        try:
-            self._load(path)
-            return True
-        except (ValueError, OSError):
-            return False
-
-    def _backup_daily(self) -> None:
-        """그날(KST) 첫 저장 직전의 파일을 하루 한 번 남긴다. 실패해도 대화 저장은 계속한다."""
-        today = kst_day()
-        if self._backup_day == today or time.time() < self._backup_retry_at:
-            return
-        target = self.backup_dir / f"{self.path.stem}-{today}.json"
-        tmp = target.with_suffix(".tmp")
-        try:
-            if self.path.exists() and not target.exists():
-                if not self._readable(self.path):
-                    raise OSError("지금 저장 파일이 깨져 있어 백업하지 않음")
-                self.backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-                # 백업 때문에 디스크가 차서 대화 저장이 막히지 않게 여유가 있을 때만 남긴다
-                if shutil.disk_usage(self.backup_dir).free < self.path.stat().st_size * 5:
-                    raise OSError("디스크 여유 공간 부족")
-                shutil.copyfile(self.path, tmp)
-                tmp.chmod(0o600)
-                tmp.replace(target)
-                for old in self._backups()[:-env_int("STATE_BACKUP_DAYS", 14)]:
-                    old.unlink()
-            self._backup_day = today
-        except OSError as exc:
-            self._backup_retry_at = time.time() + 3600
-            print(f"[경고] 대화 백업 실패(1시간 뒤 다시 시도): {exc}", flush=True)
-            with contextlib.suppress(OSError):
-                tmp.unlink()
-
-    def save(self, notify: bool = True) -> None:
-        _ensure_state(self.state)
-        _trim(self.state)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(json.dumps(self.state, ensure_ascii=False), encoding="utf-8")
-        self._backup_daily()
-        tmp.replace(self.path)
-        if notify:
-            self.version += 1
-            event_hub.notify("state")
-            cloud_responder.trigger()
-
-
-class PostgresStore:
-    """Neon Postgres 단일 행 JSONB 저장. 재배포·재시작해도 대화가 남는다.
-
-    state(id=1, data jsonb, updated_at) 한 행에 전체 상태를 upsert한다.
-    단일 인스턴스 전제: 프로세스 내 lock이 쓰기를 직렬화하고,
-    upsert 자체가 원자적이라 중간 상태가 저장되지 않는다.
-    """
-
-    backend = "postgres"
-
-    def __init__(self, database_url: str):
-        import psycopg  # 지연 임포트: 파일 폴백 시 패키지 없어도 동작
-        from psycopg.types.json import Jsonb
-
-        self._psycopg = psycopg
-        self._Jsonb = Jsonb
-        self.url = database_url
-        self.lock = threading.Lock()
-        self.version = 1
-        self._conn = None
-        self.state = _empty_state()
-        conn = self._get_conn()
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS state ("
-            "id integer PRIMARY KEY, "
-            "data jsonb NOT NULL, "
-            "updated_at timestamptz NOT NULL DEFAULT now())"
-        )
-        row = conn.execute("SELECT data FROM state WHERE id = 1").fetchone()
-        if row and isinstance(row[0], dict):
-            self.state = row[0]
-        _ensure_state(self.state)
-
-    def _connect(self):
-        return self._psycopg.connect(self.url, autocommit=True, connect_timeout=10)
-
-    def _get_conn(self):
-        if self._conn is None or getattr(self._conn, "closed", True):
-            self._conn = self._connect()
-        return self._conn
-
-    def _reset_conn(self) -> None:
-        if self._conn is not None:
-            try:
-                self._conn.close()
-            except Exception:
-                pass
-            self._conn = None
-
-    def save(self, notify: bool = True) -> None:
-        _ensure_state(self.state)
-        _trim(self.state)
-        sql = (
-            "INSERT INTO state (id, data, updated_at) VALUES (1, %s, now()) "
-            "ON CONFLICT (id) DO UPDATE "
-            "SET data = EXCLUDED.data, updated_at = now()"
-        )
-        params = (self._Jsonb(self.state),)
-        try:
-            self._get_conn().execute(sql, params)
-        except Exception:
-            # Reconnect once if Neon idle-closed the pooled TCP/TLS socket
-            self._reset_conn()
-            self._get_conn().execute(sql, params)
-        if notify:
-            self.version += 1
-            event_hub.notify("state")
-            cloud_responder.trigger()
-
-
-class EventHub:
-    """Thread-safe in-memory SSE fan-out hub for sub-100ms push updates."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._subs: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = set()
-        self._seq = 0
-
-    def subscribe(self, loop: asyncio.AbstractEventLoop) -> asyncio.Queue:
-        q: asyncio.Queue = asyncio.Queue(maxsize=32)
-        with self._lock:
-            self._subs.add((loop, q))
-        return q
-
-    def unsubscribe(self, loop: asyncio.AbstractEventLoop, q: asyncio.Queue) -> None:
-        with self._lock:
-            self._subs.discard((loop, q))
-
-    def notify(self, kind: str = "state") -> None:
-        with self._lock:
-            self._seq += 1
-            payload = {"seq": self._seq, "kind": kind, "at": now_iso()}
-            subs = list(self._subs)
-        for loop, q in subs:
-            def _push(queue=q, msg=payload):
-                if queue.full():
-                    try:
-                        queue.get_nowait()
-                    except asyncio.QueueEmpty:
-                        pass
-                try:
-                    queue.put_nowait(msg)
-                except asyncio.QueueFull:
-                    pass
-            try:
-                loop.call_soon_threadsafe(_push)
-            except RuntimeError:
-                pass
-
-
-event_hub = EventHub()
+# ---------------------------------------------------------------- 클라우드 답변과 저장소 고르기
 
 CLOUD_SENSITIVE_RE = re.compile(
     r"(메일|이메일|전송|결제|송금|이체|구매|삭제|지워|게시|포스팅|예약|비밀번호|패스워드|토큰|api\s*키|계좌|주민번호)",
@@ -637,7 +304,6 @@ class CloudResponder:
 cloud_responder = CloudResponder()
 
 
-from sqlite_store import SQLiteStore  # noqa: E402
 
 
 def _store_notify() -> None:
@@ -649,7 +315,7 @@ def make_store():
     database_url = env("DATABASE_URL")
     if database_url:
         try:
-            return PostgresStore(database_url)
+            return PostgresStore(database_url, _store_notify)
         except Exception as exc:  # 연결 실패 시 서비스 중단 대신 파일 폴백
             print(f"[경고] Postgres 연결 실패, 파일 저장으로 폴백: {exc}")
     state_path = env("STATE_PATH", "/tmp/ai-office-state.json")
@@ -666,7 +332,7 @@ def make_store():
             on_notify=_store_notify,
             backup_days=env_int("STATE_BACKUP_DAYS", 14),
         )
-    return FileStore(state_path)
+    return FileStore(state_path, _store_notify)
 
 
 HTML_ARTIFACT_OFFLOAD_RE = re.compile(
@@ -777,200 +443,6 @@ store = make_store()
 
 # ---------------------------------------------------------------- 첨부 저장
 
-def attachment_kind(content_type: str) -> str:
-    if content_type.startswith("image/"):
-        return "image"
-    if content_type.startswith("video/"):
-        return "video"
-    return "file"
-
-
-def attachment_token(attachment_id: str) -> str:
-    """첨부별 서명 토큰. img/video 태그는 헤더를 못 실어 URL 토큰으로 인증한다."""
-    return hmac.new(session_secret(), f"attachment:{attachment_id}".encode(),
-                    hashlib.sha256).hexdigest()[:32]
-
-
-def attachment_meta(row: dict) -> dict:
-    return {
-        "id": row["id"],
-        "filename": row["filename"],
-        "content_type": row["content_type"],
-        "size": row["size"],
-        "kind": attachment_kind(row["content_type"]),
-        "room": normalize_room(row.get("room")),
-        "url": f"/api/chat/attachment/{row['id']}?t={attachment_token(row['id'])}",
-    }
-
-
-class FileAttachments:
-    """DATABASE_URL이 없을 때의 첨부 저장. 오라클 서버도 이것을 쓴다.
-
-    STATE_PATH 옆 attachments.json에는 이름·크기 같은 정보만 두고, 내용은 attachments/ 폴더에
-    파일로 둔다. 내용까지 JSON에 두면 모든 첨부가 메모리에 올라가고, 하나 올릴 때마다 전부 다시 쓴다.
-    예전 방식으로 저장된 항목(JSON 안의 data)은 그대로 읽는다.
-    """
-
-    def __init__(self, path: str):
-        self.path = Path(path)
-        self.lock = threading.Lock()
-        self.blob_dir = self.path.parent / "attachments"
-        self.rows: dict[str, dict] = {}
-        if self.path.exists():
-            try:
-                self.rows = json.loads(self.path.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, OSError):
-                self.rows = {}
-
-    def _save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.rows, ensure_ascii=False),
-                       encoding="utf-8")
-        with contextlib.suppress(OSError):
-            tmp.chmod(0o600)
-        tmp.replace(self.path)
-
-    def _blob(self, attachment_id: str) -> Path:
-        # 파일 이름은 해시로 만든다. id에 무엇이 들어 있어도 폴더 밖을 가리킬 수 없다.
-        return self.blob_dir / hashlib.sha256(attachment_id.encode()).hexdigest()
-
-    def put(self, row: dict, data: bytes) -> None:
-        with self.lock:
-            self.blob_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            blob = self._blob(row["id"])
-            tmp = blob.with_suffix(".tmp")
-            tmp.write_bytes(data)
-            tmp.replace(blob)
-            self.rows[row["id"]] = dict(row)
-            self._save()
-
-    def get(self, attachment_id: str) -> Optional[tuple[dict, bytes]]:
-        row = self.rows.get(attachment_id)
-        if row is None:
-            return None
-        meta = {k: row.get(k) for k in
-                ("id", "filename", "content_type", "size", "created_at",
-                 "uploaded_by", "room")}
-        if "data" in row:
-            return meta, base64.b64decode(row["data"])
-        try:
-            return meta, self._blob(attachment_id).read_bytes()
-        except OSError:
-            return None
-
-    def meta(self, attachment_id: str) -> Optional[dict]:
-        row = self.rows.get(attachment_id)
-        if row is None:
-            return None
-        return {k: row.get(k) for k in
-                ("id", "filename", "content_type", "size", "created_at",
-                 "uploaded_by", "room")}
-
-    def total_size(self) -> int:
-        return sum(r["size"] for r in self.rows.values())
-
-    def room_size(self, room: str) -> int:
-        return sum(r["size"] for r in self.rows.values()
-                   if normalize_room(r.get("room")) == normalize_room(room))
-
-    def delete(self, attachment_id: str) -> bool:
-        with self.lock:
-            if attachment_id not in self.rows:
-                return False
-            del self.rows[attachment_id]
-            self._save()
-            with contextlib.suppress(OSError):
-                self._blob(attachment_id).unlink()
-            return True
-
-
-class PostgresAttachments:
-    """Neon Postgres attachments 테이블. 원본 바이너리(bytea) 영구 저장."""
-
-    def __init__(self, database_url: str):
-        import psycopg
-
-        self._psycopg = psycopg
-        self.url = database_url
-        with self._connect() as conn:
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS attachments ("
-                "id text PRIMARY KEY, "
-                "filename text NOT NULL, "
-                "content_type text NOT NULL, "
-                "size bigint NOT NULL, "
-                "data bytea NOT NULL, "
-                "uploaded_by text NOT NULL DEFAULT '', "
-                "created_at timestamptz NOT NULL DEFAULT now())"
-            )
-            conn.execute(
-                "ALTER TABLE attachments ADD COLUMN IF NOT EXISTS "
-                "room text NOT NULL DEFAULT 'lee'")
-
-    def _connect(self):
-        return self._psycopg.connect(self.url, autocommit=True, connect_timeout=10)
-
-    def put(self, row: dict, data: bytes) -> None:
-        with self._connect() as conn:
-            conn.execute(
-                "INSERT INTO attachments "
-                "(id, filename, content_type, size, data, uploaded_by, room) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s)",
-                (row["id"], row["filename"], row["content_type"],
-                 row["size"], data, row["uploaded_by"],
-                 normalize_room(row.get("room"))),
-            )
-
-    def get(self, attachment_id: str) -> Optional[tuple[dict, bytes]]:
-        with self._connect() as conn:
-            found = conn.execute(
-                "SELECT id, filename, content_type, size, data, uploaded_by, "
-                "created_at, room FROM attachments WHERE id = %s",
-                (attachment_id,),
-            ).fetchone()
-        if found is None:
-            return None
-        meta = {"id": found[0], "filename": found[1],
-                "content_type": found[2], "size": found[3],
-                "uploaded_by": found[5], "room": found[7],
-                "created_at": found[6].isoformat() if found[6] else None}
-        return meta, bytes(found[4])
-
-    def meta(self, attachment_id: str) -> Optional[dict]:
-        with self._connect() as conn:
-            found = conn.execute(
-                "SELECT id, filename, content_type, size, uploaded_by, "
-                "created_at, room FROM attachments WHERE id = %s",
-                (attachment_id,),
-            ).fetchone()
-        if found is None:
-            return None
-        return {"id": found[0], "filename": found[1],
-                "content_type": found[2], "size": found[3],
-                "uploaded_by": found[4], "room": found[6],
-                "created_at": found[5].isoformat() if found[5] else None}
-
-    def total_size(self) -> int:
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT COALESCE(SUM(size), 0) FROM attachments").fetchone()
-        return int(row[0]) if row else 0
-
-    def room_size(self, room: str) -> int:
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT COALESCE(SUM(size), 0) FROM attachments "
-                "WHERE room = %s", (normalize_room(room),)).fetchone()
-        return int(row[0]) if row else 0
-
-    def delete(self, attachment_id: str) -> bool:
-        with self._connect() as conn:
-            cur = conn.execute(
-                "DELETE FROM attachments WHERE id = %s", (attachment_id,))
-            return cur.rowcount > 0
-
-
 def make_attachments():
     if isinstance(store, PostgresStore):
         try:
@@ -1004,15 +476,6 @@ def resolve_attachments(ids: list[str], room: Optional[str] = None) -> list[dict
         resolved.append(attachment_meta(row))
     return resolved
 
-
-def attachment_context(metas: list[dict]) -> str:
-    if not metas:
-        return ""
-    lines = []
-    for m in metas:
-        kb = max(1, round(m["size"] / 1024))
-        lines.append(f"[첨부] {m['filename']} ({m['kind']}, {kb}KB) {m['url']}")
-    return "\n" + "\n".join(lines)
 
 # ---------------------------------------------------------------- 요청 제한
 
@@ -1996,10 +1459,6 @@ def healthz():
 # ---------------------------------------------------------------- 공개 카운터
 # 설치 가이드 PDF 다운로드 수. 로그인 없이 읽고 올릴 수 있는 공개 집계이며,
 # 대화 상태와 같은 저장소(Postgres JSONB 또는 파일 폴백)에 영구 보존된다.
-
-def kst_day() -> str:
-    return datetime.now(KST).strftime("%Y-%m-%d")
-
 
 def guide_download_stats() -> dict:
     downloads = store.state["guide_downloads"]

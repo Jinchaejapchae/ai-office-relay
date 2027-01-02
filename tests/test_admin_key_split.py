@@ -30,7 +30,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.delenv("ROOM_API_KEYS", raising=False)
     monkeypatch.delenv("ROOM_BY_EMAIL", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    main.store = main.FileStore(str(tmp_path / "state.json"))
+    main.store = main.FileStore(str(tmp_path / "state.json"), main._store_notify)
     main.attachments_store = main.FileAttachments(str(tmp_path / "attachments.json"))
     main._agent_message_rate.clear()
     main._rate.clear()

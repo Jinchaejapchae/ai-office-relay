@@ -14,7 +14,7 @@ def _client(tmp_path, monkeypatch):
     monkeypatch.setenv("RELAY_SHARED_KEY", "test-key")
     monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    relay.store = relay.FileStore(tmp_path / "state.json")
+    relay.store = relay.FileStore(tmp_path / "state.json", relay._store_notify)
     return TestClient(relay.app)
 
 
