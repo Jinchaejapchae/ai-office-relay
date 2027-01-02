@@ -11,16 +11,19 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import main  # noqa: E402
+import a2a  # noqa: E402
+import db  # noqa: E402
+import storage  # noqa: E402
 
 
 def _setup_relay(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("RELAY_SHARED_KEY", "test-shared-key")
     monkeypatch.setenv("ROOM_API_KEYS", "alpha:alpha-key,beta:beta-key")
     monkeypatch.setenv("RATE_LIMIT_PER_MIN", "10000")
-    main.store.path = tmp_path / "state.json"
-    main.store.state = {"items": [], "meetings": {}}
-    main._ensure_state(main.store.state)
-    main.store.save()
+    db.store.path = tmp_path / "state.json"
+    db.store.state = {"items": [], "meetings": {}}
+    storage._ensure_state(db.store.state)
+    db.store.save()
     return TestClient(main.app)
 
 
@@ -57,7 +60,7 @@ def test_a2a_message_send_worker_reply_tasks_get_and_cancel(tmp_path: Path, monk
         json={"jsonrpc": "2.0", "id": "c1", "method": "agent/getCard"},
     )
     assert card_res.status_code == 200
-    assert card_res.json()["result"]["protocolVersion"] == main.A2A_PROTOCOL_VERSION
+    assert card_res.json()["result"]["protocolVersion"] == a2a.A2A_PROTOCOL_VERSION
 
     # 2) message/send targeted to gemini
     send_res = client.post(

@@ -13,6 +13,11 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import main  # noqa: E402
+import auth  # noqa: E402
+import common  # noqa: E402
+import db  # noqa: E402
+from feed import chat_events  # noqa: E402
+import storage  # noqa: E402
 from sqlite_store import SQLiteStore  # noqa: E402
 
 LEE, WIFE = "lee@gmail.com", "wife@gmail.com"
@@ -22,7 +27,7 @@ LEE, WIFE = "lee@gmail.com", "wife@gmail.com"
 def client(monkeypatch, tmp_path):
     monkeypatch.setenv("RELAY_SHARED_KEY", "test-admin-key-123456")
     monkeypatch.setenv("ALLOWED_EMAILS", LEE)
-    monkeypatch.setattr(main, "store", open_store(tmp_path / "state.db"))
+    monkeypatch.setattr(db, "store", open_store(tmp_path / "state.db"))
     c = TestClient(main.app)
     r = c.post("/api/admin/rooms", json={"owner_email": WIFE}, headers={"X-API-Key": "test-admin-key-123456"})
     assert r.status_code == 200
@@ -30,11 +35,11 @@ def client(monkeypatch, tmp_path):
 
 
 def open_store(path):
-    return SQLiteStore(path, ensure_state_fn=main._ensure_state, trim_fn=main._trim, empty_state_fn=dict)
+    return SQLiteStore(path, ensure_state_fn=storage._ensure_state, trim_fn=storage._trim, empty_state_fn=dict)
 
 
 def login(email):
-    return {"Authorization": f"Bearer {main.make_session_token(email)}"}
+    return {"Authorization": f"Bearer {auth.make_session_token(email)}"}
 
 
 def subscribe(client, hdr, name):
@@ -44,7 +49,7 @@ def subscribe(client, hdr, name):
 
 
 def endpoints():
-    return {(s["room"], s["endpoint"]) for s in main.store.state["push_subs"]}
+    return {(s["room"], s["endpoint"]) for s in db.store.state["push_subs"]}
 
 
 def feed(client, hdr):
@@ -70,15 +75,15 @@ def test_revocation_survives_restart_and_is_forgotten_after_expiry(client, monke
     phone = login(LEE)
     client.post("/api/auth/logout", json={}, headers=phone)
     token = phone["Authorization"].split()[1]
-    assert token.rsplit(".", 1)[1] not in json.dumps(main.store.state)
+    assert token.rsplit(".", 1)[1] not in json.dumps(db.store.state)
 
-    monkeypatch.setattr(main, "store", open_store(main.store.path))
+    monkeypatch.setattr(db, "store", open_store(db.store.path))
     assert feed(client, phone) == 401
 
-    main.store.state["revoked_sessions"]["old"] = int(time.time()) - 1
+    db.store.state["revoked_sessions"]["old"] = int(time.time()) - 1
     client.post("/api/auth/logout", json={}, headers=login(LEE))
-    assert "old" not in main.store.state["revoked_sessions"]
-    assert len(main.store.state["revoked_sessions"]) == 2
+    assert "old" not in db.store.state["revoked_sessions"]
+    assert len(db.store.state["revoked_sessions"]) == 2
 
 
 def test_cannot_remove_another_rooms_notifications(client):
@@ -92,14 +97,14 @@ def test_shared_device_only_notifies_the_last_account(client):
     subscribe(client, login(LEE), "tablet")
     tablet = subscribe(client, login(WIFE), "tablet")
     assert [e for _, e in endpoints()] == [tablet]
-    assert next(iter(endpoints()))[0] != main.DEFAULT_ROOM
+    assert next(iter(endpoints()))[0] != common.DEFAULT_ROOM
 
 
 def test_tokens_issued_before_the_update_still_work(client):
     import hashlib
     import hmac
     body = base64.urlsafe_b64encode(json.dumps({"email": LEE, "exp": int(time.time()) + 60}).encode()).decode().rstrip("=")
-    old = {"Authorization": f"Bearer {body}.{hmac.new(main.session_secret(), body.encode(), hashlib.sha256).hexdigest()}"}
+    old = {"Authorization": f"Bearer {body}.{hmac.new(common.session_secret(), body.encode(), hashlib.sha256).hexdigest()}"}
     assert feed(client, old) == 200
     client.post("/api/auth/logout", json={}, headers=old)
     assert feed(client, old) == 401
@@ -121,7 +126,7 @@ def test_open_live_stream_closes_after_logout(client):
             return False
 
     async def run():
-        gen = (await main.chat_events(Req(), email=LEE)).body_iterator
+        gen = (await chat_events(Req(), email=LEE)).body_iterator
         assert "ready" in await anext(gen)
         client.post("/api/auth/logout", json={}, headers=phone)
         with pytest.raises(StopAsyncIteration):

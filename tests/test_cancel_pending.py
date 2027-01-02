@@ -8,6 +8,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from fastapi.testclient import TestClient  # noqa: E402
 
 import main as relay  # noqa: E402
+import auth  # noqa: E402
+import db  # noqa: E402
+import storage  # noqa: E402
 
 
 def _client(tmp_path, monkeypatch):
@@ -16,8 +19,8 @@ def _client(tmp_path, monkeypatch):
     monkeypatch.setenv("ROOM_API_KEYS", "wife:wife-key")
     monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    relay.store = relay.FileStore(tmp_path / "state.json", relay._store_notify)
-    relay._rate.clear()
+    db.store = storage.FileStore(tmp_path / "state.json", db._store_notify)
+    auth._rate.clear()
     return TestClient(relay.app)
 
 

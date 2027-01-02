@@ -18,6 +18,16 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import common  # noqa: E402
 import main  # noqa: E402
+import accounts  # noqa: E402
+import agents_api  # noqa: E402
+import auth  # noqa: E402
+import cloud  # noqa: E402
+import conversation  # noqa: E402
+import db  # noqa: E402
+import feed  # noqa: E402
+import storage  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
@@ -27,9 +37,9 @@ API = {"X-API-Key": "test-shared-key"}
 
 @pytest.fixture(autouse=True)
 def fresh_state():
-    main.store.state = {"items": [], "meetings": {}}
-    main.store.save()
-    main._agent_message_rate.clear()
+    db.store.state = {"items": [], "meetings": {}}
+    db.store.save()
+    agents_api._agent_message_rate.clear()
     yield
 
 
@@ -42,7 +52,7 @@ def session_headers(monkeypatch):
             "email_verified": "true",
         }
 
-    monkeypatch.setattr(main, "verify_google_token", fake_verify)
+    monkeypatch.setattr(accounts, "verify_google_token", fake_verify)
     resp = client.post("/api/auth/google", json={"id_token": "fake"})
     assert resp.status_code == 200
     return {"Authorization": f"Bearer {resp.json()['session_token']}"}
@@ -87,7 +97,7 @@ def test_google_auth_rejects_disallowed_email(monkeypatch):
         return {"aud": "test-client-id", "email": "stranger@example.com",
                 "email_verified": "true"}
 
-    monkeypatch.setattr(main, "verify_google_token", fake_verify)
+    monkeypatch.setattr(accounts, "verify_google_token", fake_verify)
     resp = client.post("/api/auth/google", json={"id_token": "fake"})
     assert resp.status_code == 403
 
@@ -97,7 +107,7 @@ def test_google_auth_rejects_wrong_client(monkeypatch):
         return {"aud": "other-client", "email": "boss@example.com",
                 "email_verified": "true"}
 
-    monkeypatch.setattr(main, "verify_google_token", fake_verify)
+    monkeypatch.setattr(accounts, "verify_google_token", fake_verify)
     resp = client.post("/api/auth/google", json={"id_token": "fake"})
     assert resp.status_code == 401
 
@@ -164,7 +174,7 @@ def test_extend_revives_finished_meeting(session_headers):
 
 
 def test_extend_over_max_rejected(session_headers):
-    result = send(session_headers, participants=["muse"], meeting_turns=main.MAX_TURNS - 2)
+    result = send(session_headers, participants=["muse"], meeting_turns=common.MAX_TURNS - 2)
     resp = client.post(
         "/api/chat/extend",
         json={"meeting_id": result["meeting_id"], "add_turns": 4},
@@ -183,7 +193,7 @@ def test_duplicate_reply_does_not_create_next_turn(session_headers):
 
 
 def test_meeting_turns_out_of_range_422(session_headers):
-    for bad in (0, main.MAX_TURNS + 1):
+    for bad in (0, common.MAX_TURNS + 1):
         resp = client.post(
             "/api/chat/send",
             json={"message": "x", "meeting_turns": bad},
@@ -503,20 +513,20 @@ def test_postgres_store_persists_across_instances(monkeypatch):
     db = {}
     for name, mod in _fake_psycopg_modules(db).items():
         monkeypatch.setitem(sys.modules, name, mod)
-    store1 = main.PostgresStore("postgresql://fake/db")
+    store1 = storage.PostgresStore("postgresql://fake/db")
     assert store1.state["items"] == [] and store1.state["meetings"] == {}
     assert store1.state["agendas"] == []
     store1.state["items"].append({"id": "x", "status": "done", "acked": True})
     store1.save()
     # 재배포 시뮬레이션: 새 인스턴스가 같은 DB에서 복원
-    store2 = main.PostgresStore("postgresql://fake/db")
+    store2 = storage.PostgresStore("postgresql://fake/db")
     assert [i["id"] for i in store2.state["items"]] == ["x"]
     assert store2.backend == "postgres"
 
 
 def test_make_store_falls_back_without_database_url(monkeypatch):
     monkeypatch.delenv("DATABASE_URL", raising=False)
-    assert isinstance(main.make_store(), main.FileStore)
+    assert isinstance(db.make_store(), storage.FileStore)
 
 
 def test_healthz_reports_storage():
@@ -827,8 +837,8 @@ def test_guide_download_counter_public_and_persistent():
     assert after["total"] == 2 and after["today"] == 2
 
     # 같은 저장소(state)에 남아 재시작 뒤에도 유지된다
-    assert main.store.state["guide_downloads"]["total"] == 2
-    assert main.store.state["guide_downloads"]["days"][after["day"]] == 2
+    assert db.store.state["guide_downloads"]["total"] == 2
+    assert db.store.state["guide_downloads"]["days"][after["day"]] == 2
 
 
 def test_healthz_reports_version():
@@ -866,15 +876,15 @@ def test_upload_and_serve_with_token(session_headers):
 
 
 def test_upload_size_limits(session_headers, monkeypatch):
-    monkeypatch.setitem(main.ATTACHMENT_LIMITS, "image", 10)
+    monkeypatch.setitem(common.ATTACHMENT_LIMITS, "image", 10)
     resp = upload(session_headers, data=b"x" * 11)
     assert resp.status_code == 413
     assert "10MB" in resp.json()["detail"] or "MB" in resp.json()["detail"]
-    monkeypatch.setitem(main.ATTACHMENT_LIMITS, "video", 10)
+    monkeypatch.setitem(common.ATTACHMENT_LIMITS, "video", 10)
     resp = upload(session_headers, name="clip.mp4", data=b"x" * 11,
                   ctype="video/mp4")
     assert resp.status_code == 413
-    monkeypatch.setitem(main.ATTACHMENT_LIMITS, "file", 10)
+    monkeypatch.setitem(common.ATTACHMENT_LIMITS, "file", 10)
     resp = upload(session_headers, name="doc.pdf", data=b"x" * 11,
                   ctype="application/pdf")
     assert resp.status_code == 413
@@ -1011,7 +1021,7 @@ def test_agenda_delete_hides_from_list_but_preserves_data(session_headers):
     texts = [(i["message"], i.get("agenda_id")) for i in feed["items"]
              if i["source"] == "web"]
     assert ("보존될 안건 대화", agenda["id"]) in texts
-    stored = next(a for a in main.store.state["agendas"]
+    stored = next(a for a in db.store.state["agendas"]
                   if a["id"] == agenda["id"])
     assert stored["hidden"] is True and stored["hidden_at"]
     # 이미 숨긴 안건은 다시 지울 수 없고, 새 회의도 붙일 수 없다
@@ -1063,7 +1073,7 @@ def test_agent_message_mention_calls_agent_standalone():
 
 def test_antigravity_is_accepted_source():
     import main
-    assert "antigravity" in main.AGENTS and main.NAMES["antigravity"] == "안티그래비티"
+    assert "antigravity" in common.AGENTS and common.NAMES["antigravity"] == "안티그래비티"
     assert common.MENTION_PATTERNS["antigravity"].search("@안티그래비티 도와줘")
     assert common.MENTION_PATTERNS["antigravity"].search("@안티 확인해줘")
     assert common.MENTION_PATTERNS["antigravity"].search("@antigravity check")
@@ -1086,7 +1096,7 @@ def test_native_app_can_use_api_key_for_feed_send_clear():
 
 
 def test_all_mention_expands_to_core_four_agents():
-    found = main.find_mentions("@전체 오늘 일정 정리해줘")
+    found = common.find_mentions("@전체 오늘 일정 정리해줘")
     for a in ("muse", "gemini", "claude", "antigravity"):
         assert a in found
 
@@ -1145,7 +1155,7 @@ def test_sse_events_pushes_immediately_on_store_save():
             return False
 
     async def _run():
-        resp = await main.chat_events(_DummyReq(), email="api-key")
+        resp = await feed.chat_events(_DummyReq(), email="api-key")
         assert resp.media_type == "text/event-stream"
         assert resp.headers.get("X-Accel-Buffering") == "no"
         gen = resp.body_iterator
@@ -1153,7 +1163,7 @@ def test_sse_events_pushes_immediately_on_store_save():
         assert "event: ready" in first
 
         # Trigger store.save() from another thread, just like sync FastAPI handlers do
-        t = main.threading.Thread(target=main.store.save)
+        t = threading.Thread(target=db.store.save)
         t.start()
         t.join(timeout=2.0)
 
@@ -1207,7 +1217,7 @@ def test_cloud_responder_handles_configured_agents_only(session_headers, monkeyp
         called.append(source)
         return f"{source} 클라우드 즉답 완료"
 
-    monkeypatch.setattr(main.cloud_responder, "_call_gemini", fake_gemini)
+    monkeypatch.setattr(cloud.cloud_responder, "_call_gemini", fake_gemini)
     r = client.post(
         "/api/chat/send",
         headers=session_headers,
@@ -1216,13 +1226,13 @@ def test_cloud_responder_handles_configured_agents_only(session_headers, monkeyp
     assert r.status_code == 200
 
     # Wait briefly for daemon thread to finish gemini reply
-    deadline = main.time.time() + 2.0
-    while main.time.time() < deadline:
+    deadline = time.time() + 2.0
+    while time.time() < deadline:
         feed = client.get("/api/chat/feed?room=wife", headers=session_headers).json()
         done_gemini = [i for i in feed["items"] if i["source"] == "gemini" and i["status"] == "done"]
         if done_gemini:
             break
-        main.time.sleep(0.05)
+        time.sleep(0.05)
 
     assert "gemini" in called
     assert "claude" not in called  # claude remains for MacBook CLI (hybrid)
@@ -1258,7 +1268,7 @@ def test_login_bound_room_locks_api_key_and_second_google_account(session_header
     assert not any("대표님 전용 메모" in t for t in wife_texts)
 
     # Wife Google session is also locked to her own room ("wife")
-    wife_google_headers = {"Authorization": f"Bearer {main.make_session_token('wife@example.com')}"}
+    wife_google_headers = {"Authorization": f"Bearer {auth.make_session_token('wife@example.com')}"}
     wg_feed = client.get("/api/chat/feed?room=lee", headers=wife_google_headers).json()
     assert wg_feed["room"] == "wife"
     assert not any("대표님 전용 메모" in (i.get("message") or "") for i in wg_feed["items"])
@@ -1540,13 +1550,13 @@ def test_is_repeated_reply_catches_paraphrased_and_duplicate_approval_cards(sess
     assert r_a.json()["repeated_reply"] is False
 
     # Near-duplicate / second approval card in the same user turn is caught immediately
-    assert main.is_repeated_reply(
+    assert conversation.is_repeated_reply(
         "antigravity",
         "다른 문구가 조금 섞여도 ⚡ **로컬 작업 승인 대기** 카드는 같은 턴에서 중복으로 판정됩니다.",
         exclude_id="other-id",
         room="lee",
     ) is True
-    assert main.is_repeated_reply(
+    assert conversation.is_repeated_reply(
         "antigravity",
         "요청하신 작업을 전용 격리 작업 폴더에서 바로 실행하려면 아래 권한 승인이 필요합니다!!",
         exclude_id="other-id",

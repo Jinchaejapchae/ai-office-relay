@@ -14,6 +14,12 @@ os.environ.pop("DATABASE_URL", None)
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import main  # noqa: E402
+import accounts  # noqa: E402
+import agents_api  # noqa: E402
+import attachments  # noqa: E402
+import auth  # noqa: E402
+import db  # noqa: E402
+import storage  # noqa: E402
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
@@ -28,9 +34,9 @@ def client(tmp_path, monkeypatch):
     monkeypatch.delenv("ROOM_API_KEYS", raising=False)
     monkeypatch.delenv("ROOM_BY_EMAIL", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    main.store = main.FileStore(str(tmp_path / "state.json"), main._store_notify)
-    main.attachments_store = main.FileAttachments(str(tmp_path / "attachments.json"))
-    main._agent_message_rate.clear()
+    db.store = storage.FileStore(str(tmp_path / "state.json"), db._store_notify)
+    db.attachments_store = attachments.FileAttachments(str(tmp_path / "attachments.json"))
+    agents_api._agent_message_rate.clear()
     return TestClient(main.app)
 
 
@@ -58,9 +64,9 @@ def test_admin_room_create_list_rotate_delete(client):
     key = make_room(client, "alice", "alice@example.com")
     assert len(key) >= 32
     # 원문 키는 저장되지 않고 해시만 남는다
-    stored = main.store.state["rooms"]["alice"]
+    stored = db.store.state["rooms"]["alice"]
     assert key not in str(stored)
-    assert stored["key_hash"] == main._key_hash(key)
+    assert stored["key_hash"] == auth._key_hash(key)
     # 중복/기본 방/잘못된 이름 거부
     assert client.post("/api/admin/rooms", json={"room": "alice"},
                        headers=ADMIN).status_code == 409
@@ -84,7 +90,7 @@ def test_admin_room_create_list_rotate_delete(client):
     assert client.delete("/api/admin/rooms/alice", headers=ADMIN).status_code == 200
     assert client.get("/api/chat/signal?source=claude",
                       headers={"X-API-Key": new_key}).status_code == 401
-    assert any(i["message"] == "앨리스 메모" for i in main.store.state["items"])
+    assert any(i["message"] == "앨리스 메모" for i in db.store.state["items"])
 
 
 def test_room_key_isolation_signal_pending_feed_reply(client):
@@ -175,7 +181,7 @@ def test_owner_email_login_locked_to_room(client, monkeypatch):
         return {"aud": "test-client-id", "email": "alice@example.com",
                 "email_verified": "true"}
 
-    monkeypatch.setattr(main, "verify_google_token", fake_verify)
+    monkeypatch.setattr(accounts, "verify_google_token", fake_verify)
     resp = client.post("/api/auth/google", json={"id_token": "fake"})
     assert resp.status_code == 200, resp.text
     assert resp.json()["room"] == "alice"
@@ -211,14 +217,14 @@ def test_agenda_ack_extend_end_summarize_isolation(client):
     # ack: 상대 방 항목은 ack되지 않는다
     bob_item = client.get("/api/chat/pending?source=claude", headers=hb).json()["items"][0]
     client.post("/api/chat/ack", headers=ha, json={"ids": [bob_item["id"]]})
-    stored = next(i for i in main.store.state["items"] if i["id"] == bob_item["id"])
+    stored = next(i for i in db.store.state["items"] if i["id"] == bob_item["id"])
     assert not stored["acked"]
 
     # summarize: 자기 방 전문만
     send_room(client, alice, "앨리스 요약 대상")
     r = client.post("/api/chat/summarize", headers=ha)
     assert r.status_code == 200
-    item = next(i for i in main.store.state["items"] if i["id"] == r.json()["id"])
+    item = next(i for i in db.store.state["items"] if i["id"] == r.json()["id"])
     assert item["room"] == "alice"
     assert "밥 회의" not in item["message"]
 
@@ -249,7 +255,7 @@ def test_attachment_room_isolation(client):
 def test_room_registry_persists_in_state_file(client, tmp_path):
     key = make_room(client, "alice", "alice@example.com")
     # 같은 상태 파일을 다시 읽어도 방 키 인증이 유지된다
-    main.store = main.FileStore(str(tmp_path / "state.json"), main._store_notify)
-    assert main.room_for_api_key(key) == "alice"
+    db.store = storage.FileStore(str(tmp_path / "state.json"), db._store_notify)
+    assert auth.room_for_api_key(key) == "alice"
     assert client.get("/api/chat/signal?source=claude",
                       headers={"X-API-Key": key}).status_code == 200

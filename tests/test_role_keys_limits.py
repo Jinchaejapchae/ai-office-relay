@@ -14,6 +14,11 @@ os.environ.pop("DATABASE_URL", None)
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import main  # noqa: E402
+import agents_api  # noqa: E402
+import attachments  # noqa: E402
+import auth  # noqa: E402
+import db  # noqa: E402
+import storage  # noqa: E402
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
@@ -32,10 +37,10 @@ def client(tmp_path, monkeypatch):
                  "ROOM_ATTACHMENT_LIMIT_MB", "ROOM_MAX_AGENDAS",
                  "ROOM_MAX_SESSIONS"):
         monkeypatch.delenv(name, raising=False)
-    main.store = main.FileStore(str(tmp_path / "state.json"), main._store_notify)
-    main.attachments_store = main.FileAttachments(str(tmp_path / "attachments.json"))
-    main._agent_message_rate.clear()
-    main._rate.clear()
+    db.store = storage.FileStore(str(tmp_path / "state.json"), db._store_notify)
+    db.attachments_store = attachments.FileAttachments(str(tmp_path / "attachments.json"))
+    agents_api._agent_message_rate.clear()
+    auth._rate.clear()
     return TestClient(main.app)
 
 
@@ -94,7 +99,7 @@ def test_per_agent_key_fixes_sender(client):
     assert client.post("/api/chat/agent-message", headers=claude_key,
                        json={"source": "gemini",
                              "message": "사칭"}).status_code == 403
-    gemini_item = next(i for i in main.store.state["items"]
+    gemini_item = next(i for i in db.store.state["items"]
                        if i["source"] == "gemini" and i["status"] == "pending")
     assert client.post("/api/chat/reply", headers=claude_key,
                        json={"id": gemini_item["id"],
@@ -141,7 +146,7 @@ def test_quota_status_announced_once_and_in_feed(client):
     assert r.json()["reset_at"] == "2026-12-31T15:00:00+00:00"
     # 같은 보고 반복 시 안내 중복 없음
     client.post("/api/chat/agent-status", headers=agent, json=body)
-    notices = [i for i in main.store.state["items"]
+    notices = [i for i in db.store.state["items"]
                if i.get("kind") == "quota_notice"]
     assert len(notices) == 1
     assert "사용량 한도가 가득 찼습니다" in notices[0]["reply"]
@@ -171,7 +176,7 @@ def test_room_rate_limit(client, monkeypatch):
     keys = make_room(client)
     agent = {"X-API-Key": keys["agent_api_key"]}
     monkeypatch.setenv("ROOM_RATE_LIMIT_PER_MIN", "3")
-    main._rate.clear()
+    auth._rate.clear()
     codes = [client.get("/api/chat/signal?source=claude",
                         headers=agent).status_code for _ in range(5)]
     assert codes[:3] == [200, 200, 200]

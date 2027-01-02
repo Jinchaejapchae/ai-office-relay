@@ -33,6 +33,19 @@
 재배포·재시작해도 대화 유지), 없으면 `/tmp` JSON 파일 폴백. 최대 1000건(pending 보존).
 `/healthz` 응답의 `storage` 필드로 현재 백엔드(postgres/file) 확인 가능.
 
+## 파일 구성
+
+`main.py`는 앱을 만들고 각 파일의 주소를 붙이기만 합니다.
+
+| 묶음 | 파일 |
+|---|---|
+| 바탕 | `common.py`(상수, 작은 함수), `schemas.py`(요청 모양), `storage.py`·`sqlite_store.py`·`attachments.py`(저장소), `db.py`(지금 쓰는 저장소), `auth.py`(로그인·키 확인, 요청 제한), `events.py`(실시간 통로), `conversation.py`(대화 항목, 다음 발언자) |
+| 앱이 부르는 API | `chat_api.py`, `feed.py`, `sessions.py`, `agendas.py`, `files_api.py`, `accounts.py`, `rooms.py`, `skills.py`(기본 목록은 `skill_catalog.py`) |
+| 비서가 부르는 API | `agents_api.py`, `agent_status.py`, `approvals.py` |
+| 그 밖 | `push.py`, `app_release.py`, `html_artifacts.py`, `guide_downloads.py`, `a2a.py`, `cloud.py` |
+
+저장소는 `db.store`로 씁니다. 값을 이름으로 가져다 두면(`from db import store`) 시험에서 바꿔 끼운 저장소가 보이지 않습니다.
+
 ## 멀티룸 (사용자별 방·키 분리)
 
 > **운영자 열람 고지**: 이 비서실은 서버 운영자가 대화 내용을 열람할 수 있는
