@@ -45,7 +45,7 @@ from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
 AGENTS = ("muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori", "antigravity")
 NAMES = {"web": "대표님", "muse": "졸리", "pickle": "피클", "rok": "록비서",
@@ -1618,6 +1618,14 @@ class SendIn(BaseModel):
         return self
 
 
+class WaitingTaskIn(BaseModel):
+    """비서가 지금 대표님의 승인을 기다리는 작업 하나. 카드 글에 적힌 작업 번호로 찾는다."""
+    id: str = Field(pattern=r"^[2-9a-hjkmnp-z]{5}$")
+    action: Literal["work", "publish", "merge"]
+    scope: str = Field(default="", max_length=200)
+    local: bool = False  # 격리 작업 폴더에서 하는 작업
+
+
 class ReplyIn(BaseModel):
     id: str
     reply: str = Field(default="", max_length=48000)
@@ -1627,8 +1635,18 @@ class ReplyIn(BaseModel):
     consensus: bool = False
     # 자유 토론 패스: 할 말이 없으면 pass=true (reply 비워도 됨)
     pass_: bool = Field(default=False, alias="pass")
+    # 이 세션에서 이 비서가 승인을 기다리는 작업 전부. 빈 목록은 "없음", 생략은 "모름"이다.
+    waiting: Optional[list[WaitingTaskIn]] = Field(default=None, max_length=4)
 
     model_config = {"populate_by_name": True}
+
+    @field_validator("waiting", mode="wrap")
+    @classmethod
+    def _bad_list_must_not_block_the_reply(cls, value, handler):
+        try:
+            return handler(value)
+        except ValidationError:
+            return None
 
     @model_validator(mode="after")
     def _reply_required_unless_pass(self):
@@ -3182,6 +3200,51 @@ def _free_reply(body: ReplyIn, item: dict, meeting: dict) -> dict:
             "meeting_ended": meeting["ended"]}
 
 
+APPROVAL_SOURCES = ("claude", "antigravity")  # 저장소 작업과 격리 작업을 하는 비서
+
+
+def record_waiting_tasks(item: dict, waiting: Optional[list[WaitingTaskIn]]) -> None:
+    """비서가 알려 준 승인 대기 작업을 그 카드가 적힌 글에 기록한다.
+
+    앱이 대화 글을 읽고 짐작하지 않도록, 실제로 작업을 들고 있는 비서의 말만 따른다.
+    """
+    source = item["source"]
+    if waiting is None or source not in APPROVAL_SOURCES:
+        return
+    room, session = item_room(item), item_session_id(item)
+    mine = [i for i in store.state["items"]
+            if i["source"] == source and item_room(i) == room and item_session_id(i) == session]
+    now_waiting = {task.id for task in waiting}
+    known = set()
+    for it in mine:
+        approval = it.get("approval")
+        if approval:
+            approval["waiting"] = approval["id"] in now_waiting
+            known.add(approval["id"])
+    for task in waiting:
+        if task.id in known:
+            continue
+        # 나중 글이 번호를 인용할 수 있으니 번호가 처음 나온 글이 카드다
+        label = f"작업 번호 `#{task.id}`"
+        card = next((i for i in mine if label in (i.get("reply") or "")), None)
+        if card:
+            card["approval"] = {**task.model_dump(), "waiting": True}
+
+
+def feed_approvals(items: list[dict]) -> list[dict]:
+    """승인을 기다리는 카드. busy면 그 비서가 답하는 중이라 지금 누르면 앞선 말과 합쳐진다.
+
+    앱은 이 목록만 본다. 대화 항목에 붙은 approval은 카드가 처리돼도 앱에 다시 전해지지 않는다.
+    """
+    answering = {(item_room(i), item_session_id(i), i["source"]) for i in items if i["status"] == "pending"}
+    return [
+        {"item_id": i["id"], "session_id": item_session_id(i), "source": i["source"],
+         **{k: i["approval"][k] for k in ("id", "action", "scope", "local")},
+         "busy": (item_room(i), item_session_id(i), i["source"]) in answering}
+        for i in items if (i.get("approval") or {}).get("waiting")
+    ]
+
+
 @app.post("/api/chat/reply", dependencies=[Depends(rate_limit)])
 def chat_reply(body: ReplyIn, ident: dict = Depends(require_agent_identity)):
     room_guard = ident["room"]
@@ -3196,6 +3259,9 @@ def chat_reply(body: ReplyIn, ident: dict = Depends(require_agent_identity)):
                 ).get("status") == "quota_exceeded":
             set_agent_status(item_room(item), item["source"], "ok")
         if item["status"] == "done":
+            if body.waiting is not None:
+                record_waiting_tasks(item, body.waiting)
+                store.save()
             return {"ok": True, "duplicate": True, "next_turn_id": None}
 
         if body.reply_to:
@@ -3207,12 +3273,14 @@ def chat_reply(body: ReplyIn, ident: dict = Depends(require_agent_identity)):
         meeting = store.state["meetings"].get(item["meeting_id"] or "")
         if meeting and meeting.get("mode") == "free" and not meeting["ended"]:
             result = _free_reply(body, item, meeting)
+            record_waiting_tasks(item, body.waiting)
             store.save()
             return result
 
         item["status"] = "done"
         item["reply"] = body.reply
         item["replied_at"] = now_iso()
+        record_waiting_tasks(item, body.waiting)
         offload_reply_html(item)
         touch_display(item)
 
@@ -3526,6 +3594,7 @@ def feed_payload(
             "delta": is_delta,
             "agent_status": feed_agent_status(eff_room),
             "agent_usage": feed_agent_usage(eff_room),
+            "approvals": feed_approvals(shown_items),
             "operator_notice": OPERATOR_NOTICE,
             "room": eff_room,
             "owner_name": owner_display_name(eff_room, email=identity_email),
